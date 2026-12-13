@@ -26,6 +26,12 @@ import java.util.Locale
 import java.util.UUID
 
 private const val RESPONSE_TIMEOUT_MS = 8000L
+private const val CALL_SILENCE_THRESHOLD_MS = 8000L
+private const val CALL_NUDGE_COOLDOWN_MS = 15000L
+private const val CALL_MAX_NUDGE_STREAK = 3
+private const val CALL_USER_SPEECH_THRESHOLD = 0.06f
+private const val CALL_NUDGE_PROMPT =
+    "(تنبيه من التطبيق، مش من المستخدم: المستخدم ساكت من حوالي 8 ثواني. كمّل الكلام انت من نفسك كأنك صاحبه، قول حاجة خفيفة أو اسأله سؤال قصير، ومتكررش نفس السؤال اللي قلته قبل كده.)"
 
 enum class AppScreen {
     SETUP,
@@ -73,6 +79,9 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         context = application,
         apiKeyStore = apiKeyStore,
         onCallAudioReceived = { pcmBytes ->
+            if (_uiState.value.currentScreen == AppScreen.CALL) {
+                lastActivityMs = System.currentTimeMillis()
+            }
             audioEngine.enqueueAssistantAudio(pcmBytes)
         },
         onCallTurnComplete = {
@@ -104,6 +113,16 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
 
     private var timerJob: Job? = null
     private var responseTimeoutJob: Job? = null
+    private var nudgeWatchdogJob: Job? = null
+
+    @Volatile
+    private var lastActivityMs: Long = 0L
+
+    @Volatile
+    private var lastNudgeMs: Long = 0L
+
+    @Volatile
+    private var nudgeStreak: Int = 0
 
     @Volatile
     private var awaitingChatResponse: Boolean = false
@@ -121,16 +140,26 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             audioEngine.isAssistantSpeaking.collect { speaking ->
+                if (speaking && _uiState.value.currentScreen == AppScreen.CALL) {
+                    lastActivityMs = System.currentTimeMillis()
+                }
                 _uiState.update { it.copy(isAssistantSpeaking = speaking) }
             }
         }
         viewModelScope.launch {
             audioEngine.assistantVoiceLevel.collect { level ->
+                if (level > CALL_USER_SPEECH_THRESHOLD && _uiState.value.currentScreen == AppScreen.CALL) {
+                    lastActivityMs = System.currentTimeMillis()
+                }
                 _uiState.update { it.copy(assistantVoiceLevel = level) }
             }
         }
         viewModelScope.launch {
             audioEngine.userVoiceLevel.collect { level ->
+                if (level > CALL_USER_SPEECH_THRESHOLD && _uiState.value.currentScreen == AppScreen.CALL) {
+                    lastActivityMs = System.currentTimeMillis()
+                    nudgeStreak = 0
+                }
                 _uiState.update { it.copy(userVoiceLevel = level) }
             }
         }
@@ -440,7 +469,13 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
+        val now = System.currentTimeMillis()
+        lastActivityMs = now
+        lastNudgeMs = 0L
+        nudgeStreak = 0
+
         startCallTimer()
+        startCallNudgeWatchdog()
         liveManager.setMode(LiveMode.CALL)
         liveManager.startSession(LiveMode.CALL)
         audioEngine.start { micChunk ->
@@ -467,6 +502,9 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
     fun hangUp() {
         timerJob?.cancel()
         timerJob = null
+        nudgeWatchdogJob?.cancel()
+        nudgeWatchdogJob = null
+        nudgeStreak = 0
         cameraController.stop()
         audioEngine.stop()
         liveManager.setMode(LiveMode.CHAT)
@@ -494,9 +532,42 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun startCallNudgeWatchdog() {
+        nudgeWatchdogJob?.cancel()
+        nudgeWatchdogJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1000L)
+                val state = _uiState.value
+                if (state.currentScreen != AppScreen.CALL) continue
+
+                val now = System.currentTimeMillis()
+                val userSpeaking = state.userVoiceLevel > CALL_USER_SPEECH_THRESHOLD
+                val assistantSpeaking = state.isAssistantSpeaking
+
+                if (userSpeaking) {
+                    lastActivityMs = now
+                    nudgeStreak = 0
+                } else if (assistantSpeaking) {
+                    lastActivityMs = now
+                } else if (
+                    state.connectionStatus == ConnectionStatus.CONNECTED &&
+                    now - lastActivityMs >= CALL_SILENCE_THRESHOLD_MS &&
+                    now - lastNudgeMs >= CALL_NUDGE_COOLDOWN_MS &&
+                    nudgeStreak < CALL_MAX_NUDGE_STREAK
+                ) {
+                    liveManager.sendCallNudge(CALL_NUDGE_PROMPT)
+                    lastNudgeMs = now
+                    nudgeStreak += 1
+                    lastActivityMs = now
+                }
+            }
+        }
+    }
+
     override fun onCleared() {
         timerJob?.cancel()
         responseTimeoutJob?.cancel()
+        nudgeWatchdogJob?.cancel()
         cameraController.stop()
         liveManager.closeSession()
         audioEngine.release()

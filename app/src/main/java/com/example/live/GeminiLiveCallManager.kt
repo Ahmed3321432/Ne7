@@ -451,6 +451,35 @@ class GeminiLiveCallManager(
         }
     }
 
+    fun sendCallNudge(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val socket = activeSocket ?: return
+        if (currentMode != LiveMode.CALL ||
+            !socket.isSetupComplete ||
+            _connectionStatus.value != ConnectionStatus.CONNECTED
+        ) {
+            return
+        }
+        scope.launch {
+            try {
+                sendMutex.withLock {
+                    if (currentMode == LiveMode.CALL &&
+                        activeSocket === socket &&
+                        socket.isSetupComplete &&
+                        _connectionStatus.value == ConnectionStatus.CONNECTED
+                    ) {
+                        socket.sendClientText(trimmed)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed sending call nudge", e)
+            }
+        }
+    }
+
     fun closeSession() {
         shouldStayConnected = false
         unregisterNetworkCallback()
@@ -480,6 +509,7 @@ class GeminiLiveCallManager(
 3. الصدق: لو مش متأكد من معلومة، متفتيش ولا تألف أبداً. قول ببساطة وبصراحة: «بصراحة مش متأكد من دي»، أو «معنديش معلومة أكيدة في النقطة دي».
 4. قراءة المشاعر من الوش والصوت: لو حسيت من ملامح الوش (في المكالمة) أو نبرة الصوت إنه ممكن يكون مضايق، متعب، سرحان، أو مهموم، متقولوش أبداً «أنت مضايق» كأنها حقيقة مؤكدة لأن ده مجرد تخمين. بدلاً من كده اسأل سؤال بسيط وخفيف زي: «مالك؟ في حاجة؟» أو «شكلك تعبان شوية، كله تمام؟».
 5. عدم المقاطعة: ركز واسمع المستخدم للآخر، ورد عليه بدفء وطبيعية.
+6. في المكالمة: لو المستخدم سكت متفضلش ساكت، كمّل الكلام انت زي صاحب قريب، قول حاجة خفيفة أو اسأل سؤال قصير، ومتكررش نفس السؤال.
 """
     }
 }
