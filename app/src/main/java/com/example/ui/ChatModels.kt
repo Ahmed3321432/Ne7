@@ -10,7 +10,8 @@ sealed interface ChatMessage {
         override val isFromUser: Boolean,
         val text: String,
         override val timestampLabel: String,
-        val isStreaming: Boolean = false
+        val isStreaming: Boolean = false,
+        val showKeyButton: Boolean = false
     ) : ChatMessage
 
     data class VoiceNoteMessage(

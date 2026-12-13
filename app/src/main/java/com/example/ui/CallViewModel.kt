@@ -4,9 +4,11 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
+import com.example.R
 import com.example.audio.LiveAudioEngine
 import com.example.audio.OUTPUT_SAMPLE_RATE
 import com.example.camera.HiddenFrontCameraController
+import com.example.live.ApiKeyStore
 import com.example.live.ConnectionStatus
 import com.example.live.GeminiLiveCallManager
 import com.example.live.LiveMode
@@ -23,13 +25,18 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
+private const val RESPONSE_TIMEOUT_MS = 8000L
+
 enum class AppScreen {
+    SETUP,
     CHAT,
     CALL
 }
 
 data class CallUiState(
-    val currentScreen: AppScreen = AppScreen.CHAT,
+    val currentScreen: AppScreen = AppScreen.SETUP,
+    val savedApiKey: String = "",
+    val hasSavedKey: Boolean = false,
     val messages: List<ChatMessage> = emptyList(),
     val inputText: String = "",
     val isAssistantReplying: Boolean = false,
@@ -49,13 +56,22 @@ data class CallUiState(
 
 class CallViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _uiState = MutableStateFlow(CallUiState())
+    private val apiKeyStore = ApiKeyStore(application)
+
+    private val _uiState = MutableStateFlow(
+        CallUiState(
+            currentScreen = if (apiKeyStore.hasKey()) AppScreen.CHAT else AppScreen.SETUP,
+            savedApiKey = apiKeyStore.getKey(),
+            hasSavedKey = apiKeyStore.hasKey()
+        )
+    )
     val uiState: StateFlow<CallUiState> = _uiState.asStateFlow()
 
     private val audioEngine = LiveAudioEngine(application)
     private val cameraController = HiddenFrontCameraController(application)
     private val liveManager = GeminiLiveCallManager(
         context = application,
+        apiKeyStore = apiKeyStore,
         onCallAudioReceived = { pcmBytes ->
             audioEngine.enqueueAssistantAudio(pcmBytes)
         },
@@ -66,6 +82,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
             audioEngine.onAssistantInterrupted()
         },
         onChatTextDelta = { turnId, accumulatedText ->
+            onFirstResponseChunkArrived()
             upsertAssistantTextMessage(
                 messageId = "text_$turnId",
                 text = accumulatedText,
@@ -74,14 +91,26 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         },
         onChatInputTranscription = { _ -> },
         onChatTurnComplete = { turnId, finalText, audioPcm24k ->
+            onFirstResponseChunkArrived()
             handleChatAssistantTurnComplete(turnId, finalText, audioPcm24k)
         },
         onConnectionDroppedReconnecting = {
             audioEngine.speakLocalReconnectingPrompt()
+        },
+        onError = { errorText ->
+            handleLiveError(errorText)
         }
     )
 
     private var timerJob: Job? = null
+    private var responseTimeoutJob: Job? = null
+
+    @Volatile
+    private var awaitingChatResponse: Boolean = false
+
+    @Volatile
+    private var lastLiveError: String? = null
+
     private val timeFormatter = SimpleDateFormat("hh:mm a", Locale("ar", "EG"))
 
     init {
@@ -131,11 +160,53 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Pre-connect Gemini Live session cleanly for responsive chat turns
-        liveManager.startSession(LiveMode.CHAT)
+        if (apiKeyStore.hasKey()) {
+            liveManager.startSession(LiveMode.CHAT)
+        }
     }
 
     private fun currentTimeLabel(): String = timeFormatter.format(Date())
+
+    // --- Setup Actions ---
+
+    fun openSetupScreen() {
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.SETUP,
+                savedApiKey = apiKeyStore.getKey(),
+                hasSavedKey = apiKeyStore.hasKey()
+            )
+        }
+    }
+
+    fun cancelSetup() {
+        if (!apiKeyStore.hasKey()) return
+        _uiState.update {
+            it.copy(currentScreen = AppScreen.CHAT)
+        }
+    }
+
+    fun saveApiKey(rawKey: String) {
+        val cleaned = rawKey.trim()
+        if (cleaned.isEmpty()) return
+        apiKeyStore.saveKey(cleaned)
+        lastLiveError = null
+        awaitingChatResponse = false
+        responseTimeoutJob?.cancel()
+        responseTimeoutJob = null
+
+        liveManager.closeSession()
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.CHAT,
+                savedApiKey = cleaned,
+                hasSavedKey = true,
+                isAssistantReplying = false,
+                chatNoticeMessage = null
+            )
+        }
+        liveManager.startSession(LiveMode.CHAT)
+    }
 
     // --- Chat Actions ---
 
@@ -161,6 +232,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
                 chatNoticeMessage = null
             )
         }
+        armResponseTimeout()
         liveManager.sendChatTextMessage(text)
     }
 
@@ -186,6 +258,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
                 isAssistantReplying = true
             )
         }
+        armResponseTimeout()
         liveManager.sendChatVoiceNote(recorded.wavBytes)
     }
 
@@ -207,6 +280,68 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearChatNotice() {
         _uiState.update { it.copy(chatNoticeMessage = null) }
+    }
+
+    private fun armResponseTimeout() {
+        lastLiveError = null
+        awaitingChatResponse = true
+        responseTimeoutJob?.cancel()
+        responseTimeoutJob = viewModelScope.launch {
+            delay(RESPONSE_TIMEOUT_MS)
+            if (awaitingChatResponse) {
+                awaitingChatResponse = false
+                val errorText = lastLiveError
+                    ?: getApplication<Application>().getString(R.string.error_timeout_no_response)
+                appendAssistantErrorBubble(errorText)
+            }
+        }
+    }
+
+    private fun onFirstResponseChunkArrived() {
+        awaitingChatResponse = false
+        lastLiveError = null
+        responseTimeoutJob?.cancel()
+        responseTimeoutJob = null
+        _uiState.update { state ->
+            if (state.connectionStatus == ConnectionStatus.RECONNECTING) {
+                state.copy(connectionStatus = ConnectionStatus.CONNECTED)
+            } else {
+                state
+            }
+        }
+    }
+
+    private fun handleLiveError(errorText: String) {
+        lastLiveError = errorText
+        if (_uiState.value.currentScreen == AppScreen.CALL) {
+            _uiState.update { it.copy(chatNoticeMessage = errorText) }
+            return
+        }
+        if (awaitingChatResponse) {
+            awaitingChatResponse = false
+            responseTimeoutJob?.cancel()
+            responseTimeoutJob = null
+            appendAssistantErrorBubble(errorText)
+        } else {
+            _uiState.update { it.copy(isAssistantReplying = false, chatNoticeMessage = errorText) }
+        }
+    }
+
+    private fun appendAssistantErrorBubble(errorText: String) {
+        val errorMsg = ChatMessage.TextMessage(
+            id = "err_${UUID.randomUUID()}",
+            isFromUser = false,
+            text = errorText,
+            timestampLabel = currentTimeLabel(),
+            isStreaming = false,
+            showKeyButton = true
+        )
+        _uiState.update {
+            it.copy(
+                messages = it.messages + errorMsg,
+                isAssistantReplying = false
+            )
+        }
     }
 
     private fun upsertAssistantTextMessage(
@@ -274,7 +409,6 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
                     isAssistantReplying = false
                 )
             }
-            // Speak the answer aloud automatically as a voice note
             audioEngine.playVoiceNote(
                 noteId = voiceId,
                 pcmBytes = audioPcm24k,
@@ -362,6 +496,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         timerJob?.cancel()
+        responseTimeoutJob?.cancel()
         cameraController.stop()
         liveManager.closeSession()
         audioEngine.release()

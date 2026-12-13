@@ -11,9 +11,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +45,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
@@ -115,6 +118,7 @@ fun ChatScreen(
     uiState: CallUiState,
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
+    onOpenSetup: () -> Unit,
     onCallClick: () -> Unit,
     onInputTextChanged: (String) -> Unit,
     onSendTextClick: () -> Unit,
@@ -158,6 +162,7 @@ fun ChatScreen(
                 uiState.playingVoiceNoteId.startsWith("voice_"),
             isListening = uiState.isRecordingVoiceNote,
             isReconnecting = uiState.connectionStatus == ConnectionStatus.RECONNECTING,
+            onOpenSetup = onOpenSetup,
             onCallClick = onCallClick
         )
 
@@ -197,7 +202,8 @@ fun ChatScreen(
                             message = message,
                             playingVoiceNoteId = uiState.playingVoiceNoteId,
                             playingProgress = uiState.playingProgress,
-                            onToggleVoicePlayback = onToggleVoicePlayback
+                            onToggleVoicePlayback = onToggleVoicePlayback,
+                            onOpenSetup = onOpenSetup
                         )
                     }
                 }
@@ -261,12 +267,14 @@ fun ChatScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatHeaderBar(
     subtitle: String,
     isAssistantSpeaking: Boolean,
     isListening: Boolean,
     isReconnecting: Boolean,
+    onOpenSetup: () -> Unit,
     onCallClick: () -> Unit
 ) {
     val callCd = stringResource(R.string.cd_call_button)
@@ -296,7 +304,15 @@ private fun ChatHeaderBar(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                            Column {
+                            Column(
+                                modifier = Modifier
+                                    .testTag("assistant_name_header")
+                                    .combinedClickable(
+                                        onClick = {},
+                                        onLongClick = onOpenSetup
+                                    )
+                                    .padding(vertical = 2.dp)
+                            ) {
                                 Text(
                                     text = stringResource(R.string.call_assistant_name),
                                     style = MaterialTheme.typography.titleLarge,
@@ -414,7 +430,8 @@ private fun ChatMessageRow(
     message: ChatMessage,
     playingVoiceNoteId: String?,
     playingProgress: Float,
-    onToggleVoicePlayback: (ChatMessage.VoiceNoteMessage) -> Unit
+    onToggleVoicePlayback: (ChatMessage.VoiceNoteMessage) -> Unit,
+    onOpenSetup: () -> Unit
 ) {
     // Physical LTR row ensures user bubbles stay on physical right
     // and assistant bubbles + small avatar stay on physical left.
@@ -483,6 +500,36 @@ private fun ChatMessageRow(
                                     ),
                                     color = primaryColor
                                 )
+                                if (!message.isFromUser && message.showKeyButton) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Surface(
+                                        onClick = onOpenSetup,
+                                        color = Color(0xFF131823),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.testTag("error_key_button")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(
+                                                horizontal = 12.dp,
+                                                vertical = 6.dp
+                                            ),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Key,
+                                                contentDescription = null,
+                                                tint = CalmMint,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.error_key_button),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = CalmMint
+                                            )
+                                        }
+                                    }
+                                }
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = message.timestampLabel,

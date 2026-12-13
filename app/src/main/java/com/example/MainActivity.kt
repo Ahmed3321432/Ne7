@@ -31,15 +31,13 @@ import com.example.ui.AppScreen
 import com.example.ui.CallViewModel
 import com.example.ui.screens.CallScreen
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.SetupScreen
 import com.example.ui.theme.MusaediTheme
 import com.example.ui.theme.ObsidianVoid
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // STEP 1: Configure Firebase App Check with launch intent before any UI or Firebase calls.
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
@@ -118,6 +116,15 @@ class MainActivity : ComponentActivity() {
                         label = "screen_transition"
                     ) { screen ->
                         when (screen) {
+                            AppScreen.SETUP -> {
+                                SetupScreen(
+                                    initialKey = uiState.savedApiKey,
+                                    canCancel = uiState.hasSavedKey,
+                                    onSaveKey = callViewModel::saveApiKey,
+                                    onCancel = callViewModel::cancelSetup
+                                )
+                            }
+
                             AppScreen.CHAT -> {
                                 ChatScreen(
                                     uiState = uiState,
@@ -127,6 +134,7 @@ class MainActivity : ComponentActivity() {
                                             Manifest.permission.RECORD_AUDIO
                                         )
                                     },
+                                    onOpenSetup = callViewModel::openSetupScreen,
                                     onCallClick = {
                                         callViewModel.clearChatNotice()
                                         val micGranted = ContextCompat.checkSelfPermission(

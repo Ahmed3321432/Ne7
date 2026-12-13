@@ -27,4 +27,11 @@
     <string name="cd_mute_button">كتم أو تشغيل المايك</string>
     <string name="cd_hangup_button">إنهاء المكالمة</string>
     <string name="cd_cartoon_face">وش مساعدك الشخصي</string>
+    <string name="setup_title">مفتاح Gemini</string>
+    <string name="setup_subtitle">الصق مفتاح Gemini بتاعك عشان مساعدي يشتغل</string>
+    <string name="setup_input_hint">AIza...</string>
+    <string name="setup_save_button">حفظ</string>
+    <string name="setup_get_key_hint">هات المفتاح من aistudio.google.com/apikey</string>
+    <string name="error_key_button">المفتاح</string>
+    <string name="error_timeout_no_response">مفيش رد وصل في الوقت المتوقع، اتأكد من الاتصال أو المفتاح</string>
 </resources>

@@ -1,5 +1,3 @@
-@file:OptIn(PublicPreviewAPI::class)
-
 package com.example.live
 
 import android.content.Context
@@ -8,24 +6,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.util.Log
-import com.google.firebase.Firebase
-import com.google.firebase.ai.LiveGenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.AudioTranscriptionConfig
-import com.google.firebase.ai.type.InlineData
-import com.google.firebase.ai.type.InlineDataPart
-import com.google.firebase.ai.type.LiveServerContent
-import com.google.firebase.ai.type.LiveServerGoAway
-import com.google.firebase.ai.type.LiveServerSetupComplete
-import com.google.firebase.ai.type.LiveSession
-import com.google.firebase.ai.type.PublicPreviewAPI
-import com.google.firebase.ai.type.ResponseModality
-import com.google.firebase.ai.type.SpeechConfig
-import com.google.firebase.ai.type.TextPart
-import com.google.firebase.ai.type.Voice
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.liveGenerationConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,9 +25,6 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 private const val TAG = "GeminiLiveCallManager"
-private const val LIVE_MODEL_NAME = "gemini-4-live"
-private const val AUDIO_MIME_TYPE = "audio/pcm;rate=16000"
-private const val VIDEO_MIME_TYPE = "image/jpeg"
 
 enum class ConnectionStatus {
     IDLE,
@@ -62,13 +41,15 @@ enum class LiveMode {
 
 class GeminiLiveCallManager(
     context: Context,
+    private val apiKeyStore: ApiKeyStore,
     private val onCallAudioReceived: (ByteArray) -> Unit,
     private val onCallTurnComplete: () -> Unit,
     private val onCallInterrupted: () -> Unit,
     private val onChatTextDelta: (turnId: String, accumulatedText: String) -> Unit,
     private val onChatInputTranscription: (transcript: String) -> Unit,
     private val onChatTurnComplete: (turnId: String, finalText: String, audioPcm24k: ByteArray) -> Unit,
-    private val onConnectionDroppedReconnecting: () -> Unit
+    private val onConnectionDroppedReconnecting: () -> Unit,
+    private val onError: (String) -> Unit
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -82,7 +63,7 @@ class GeminiLiveCallManager(
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
     @Volatile
-    private var activeSession: LiveSession? = null
+    private var activeSocket: GeminiLiveSocket? = null
 
     @Volatile
     private var shouldStayConnected: Boolean = false
@@ -98,21 +79,6 @@ class GeminiLiveCallManager(
     private val chatTextBuilder = StringBuilder()
     private val chatAudioBuffer = ByteArrayOutputStream()
     private val chatInputTranscriptBuilder = StringBuilder()
-
-    private val liveModel: LiveGenerativeModel by lazy {
-        Firebase.ai.liveModel(
-            modelName = LIVE_MODEL_NAME,
-            generationConfig = liveGenerationConfig {
-                responseModality = ResponseModality.AUDIO
-                speechConfig = SpeechConfig(voice = Voice("Puck"))
-                outputAudioTranscription = AudioTranscriptionConfig()
-                inputAudioTranscription = AudioTranscriptionConfig()
-            },
-            systemInstruction = content {
-                text(EGYPTIAN_COMPANION_SYSTEM_PROMPT)
-            }
-        )
-    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -170,7 +136,14 @@ class GeminiLiveCallManager(
     fun startSession(mode: LiveMode) {
         currentMode = mode
         resetChatTurnBuffers()
-        if (shouldStayConnected && activeSession != null && _connectionStatus.value == ConnectionStatus.CONNECTED) {
+        if (!apiKeyStore.hasKey()) {
+            _connectionStatus.value = ConnectionStatus.ERROR
+            onError("المفتاح غلط أو مش شغال")
+            return
+        }
+        if (shouldStayConnected && activeSocket?.isSetupComplete == true &&
+            _connectionStatus.value == ConnectionStatus.CONNECTED
+        ) {
             return
         }
         if (shouldStayConnected && connectionLoopJob?.isActive == true) {
@@ -187,6 +160,14 @@ class GeminiLiveCallManager(
             var wasEverConnected = false
 
             while (isActive && shouldStayConnected) {
+                val key = apiKeyStore.getKey()
+                if (key.isEmpty()) {
+                    _connectionStatus.value = ConnectionStatus.ERROR
+                    shouldStayConnected = false
+                    onError("المفتاح غلط أو مش شغال")
+                    break
+                }
+
                 if (!_isNetworkOnline.value) {
                     if (wasEverConnected) {
                         enterReconnectingState()
@@ -203,52 +184,70 @@ class GeminiLiveCallManager(
                     ConnectionStatus.CONNECTING
                 }
 
-                var session: LiveSession? = null
+                val sessionEnded = CompletableDeferred<Boolean>()
+                var fatalStop = false
+                var socket: GeminiLiveSocket? = null
+
                 try {
-                    Log.d(TAG, "Connecting to Gemini Live ($LIVE_MODEL_NAME) in $currentMode mode, attempt ${attempt + 1}")
-                    session = liveModel.connect()
-                    activeSession = session
-                    attempt = 0
-                    wasEverConnected = true
-                    _connectionStatus.value = ConnectionStatus.CONNECTED
-
-                    session.receive().collect { message ->
-                        when (message) {
-                            is LiveServerSetupComplete -> {
-                                Log.d(TAG, "Live session setup complete.")
+                    Log.d(TAG, "Connecting GeminiLiveSocket (mode=$currentMode), attempt ${attempt + 1}")
+                    socket = GeminiLiveSocket(
+                        apiKey = key,
+                        systemPrompt = EGYPTIAN_COMPANION_SYSTEM_PROMPT,
+                        onSetupComplete = {
+                            Log.d(TAG, "WebSocket setup complete.")
+                            attempt = 0
+                            wasEverConnected = true
+                            _connectionStatus.value = ConnectionStatus.CONNECTED
+                        },
+                        onServerContent = { event ->
+                            if (_connectionStatus.value == ConnectionStatus.RECONNECTING) {
+                                _connectionStatus.value = ConnectionStatus.CONNECTED
                             }
-                            is LiveServerContent -> {
-                                if (currentMode == LiveMode.CALL) {
-                                    handleCallServerContent(message)
-                                } else {
-                                    handleChatServerContent(message)
-                                }
+                            if (currentMode == LiveMode.CALL) {
+                                handleCallServerContent(event)
+                            } else {
+                                handleChatServerContent(event)
                             }
-                            is LiveServerGoAway -> {
-                                Log.w(TAG, "Server sent GoAway; will reconnect cleanly.")
+                        },
+                        onGoAway = {
+                            Log.w(TAG, "Server sent goAway; reconnecting cleanly.")
+                        },
+                        onFatalFailure = { errorMessage ->
+                            Log.e(TAG, "Fatal Live failure before setup: $errorMessage")
+                            fatalStop = true
+                            shouldStayConnected = false
+                            _connectionStatus.value = ConnectionStatus.ERROR
+                            onError(errorMessage)
+                            sessionEnded.complete(false)
+                        },
+                        onDisconnected = { reason ->
+                            Log.w(TAG, "Socket disconnected: $reason")
+                            if (shouldStayConnected && !fatalStop) {
+                                enterReconnectingState()
                             }
+                            sessionEnded.complete(true)
                         }
-                    }
-
-                    if (shouldStayConnected) {
-                        Log.w(TAG, "Live session stream ended while active; reconnecting.")
-                        enterReconnectingState()
-                    }
+                    )
+                    activeSocket = socket
+                    socket.connect()
+                    sessionEnded.await()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e(TAG, "Live session error", e)
-                    if (shouldStayConnected) {
+                    Log.e(TAG, "Live socket error", e)
+                    if (shouldStayConnected && !fatalStop) {
                         enterReconnectingState()
                     }
                 } finally {
-                    activeSession = null
+                    if (activeSocket === socket) {
+                        activeSocket = null
+                    }
                     try {
-                        session?.close()
+                        socket?.close()
                     } catch (_: Exception) {}
                 }
 
-                if (!shouldStayConnected) break
+                if (fatalStop || !shouldStayConnected) break
 
                 attempt++
                 val backoffMs = when (attempt) {
@@ -261,50 +260,36 @@ class GeminiLiveCallManager(
         }
     }
 
-    private fun handleCallServerContent(message: LiveServerContent) {
-        message.content?.parts?.forEach { part ->
-            if (part is InlineDataPart && part.mimeType.startsWith("audio/")) {
-                onCallAudioReceived(part.inlineData)
-            }
+    private fun handleCallServerContent(event: ServerContentEvent) {
+        event.audioChunks.forEach { pcm ->
+            onCallAudioReceived(pcm)
         }
-        if (message.interrupted) {
+        if (event.interrupted) {
             onCallInterrupted()
         }
-        if (message.turnComplete || message.generationComplete) {
+        if (event.turnComplete || event.generationComplete) {
             onCallTurnComplete()
         }
     }
 
-    private fun handleChatServerContent(message: LiveServerContent) {
-        val inputChunk = message.inputTranscription?.text
-        if (!inputChunk.isNullOrEmpty()) {
-            chatInputTranscriptBuilder.append(inputChunk)
+    private fun handleChatServerContent(event: ServerContentEvent) {
+        if (event.inputTranscription.isNotEmpty()) {
+            chatInputTranscriptBuilder.append(event.inputTranscription)
             onChatInputTranscription(chatInputTranscriptBuilder.toString().trim())
         }
 
         var textUpdated = false
-        val outChunk = message.outputTranscription?.text
-        if (!outChunk.isNullOrEmpty()) {
-            chatTextBuilder.append(outChunk)
+        if (event.outputTranscription.isNotEmpty()) {
+            chatTextBuilder.append(event.outputTranscription)
+            textUpdated = true
+        } else if (event.fallbackText.isNotEmpty()) {
+            chatTextBuilder.append(event.fallbackText)
             textUpdated = true
         }
 
-        message.content?.parts?.forEach { part ->
-            when (part) {
-                is InlineDataPart -> {
-                    if (part.mimeType.startsWith("audio/")) {
-                        synchronized(chatAudioBuffer) {
-                            chatAudioBuffer.write(part.inlineData)
-                        }
-                    }
-                }
-                is TextPart -> {
-                    if (outChunk.isNullOrEmpty() && part.text.isNotEmpty() && !part.isThought) {
-                        chatTextBuilder.append(part.text)
-                        textUpdated = true
-                    }
-                }
-                else -> {}
+        event.audioChunks.forEach { pcm ->
+            synchronized(chatAudioBuffer) {
+                chatAudioBuffer.write(pcm)
             }
         }
 
@@ -312,7 +297,7 @@ class GeminiLiveCallManager(
             onChatTextDelta(activeChatTurnId, chatTextBuilder.toString().trim())
         }
 
-        if (message.turnComplete || message.generationComplete) {
+        if (event.turnComplete || event.generationComplete) {
             val finalText = chatTextBuilder.toString().trim()
             val finalAudio = synchronized(chatAudioBuffer) { chatAudioBuffer.toByteArray() }
             val finishedTurnId = activeChatTurnId
@@ -346,11 +331,11 @@ class GeminiLiveCallManager(
         startSession(LiveMode.CHAT)
 
         scope.launch {
-            val session = waitForConnectedSession() ?: return@launch
+            val socket = waitForConnectedSocket() ?: return@launch
             try {
                 sendMutex.withLock {
-                    if (activeSession === session && !session.isClosed()) {
-                        session.send(trimmed, turnComplete = true)
+                    if (activeSocket === socket && socket.isSetupComplete) {
+                        socket.sendClientText(trimmed)
                     }
                 }
             } catch (e: CancellationException) {
@@ -367,14 +352,11 @@ class GeminiLiveCallManager(
         startSession(LiveMode.CHAT)
 
         scope.launch {
-            val session = waitForConnectedSession() ?: return@launch
+            val socket = waitForConnectedSocket() ?: return@launch
             try {
                 sendMutex.withLock {
-                    if (activeSession === session && !session.isClosed()) {
-                        val voiceContent = content("user") {
-                            inlineData(wavBytes, "audio/wav")
-                        }
-                        session.send(voiceContent, turnComplete = true)
+                    if (activeSocket === socket && socket.isSetupComplete) {
+                        socket.sendClientVoiceNote(wavBytes)
                     }
                 }
             } catch (e: CancellationException) {
@@ -385,16 +367,20 @@ class GeminiLiveCallManager(
         }
     }
 
-    private suspend fun waitForConnectedSession(): LiveSession? {
-        val existing = activeSession
-        if (existing != null && !existing.isClosed() && _connectionStatus.value == ConnectionStatus.CONNECTED) {
+    private suspend fun waitForConnectedSocket(): GeminiLiveSocket? {
+        val existing = activeSocket
+        if (existing != null && existing.isSetupComplete &&
+            _connectionStatus.value == ConnectionStatus.CONNECTED
+        ) {
             return existing
         }
         return try {
             _connectionStatus.first {
-                it == ConnectionStatus.CONNECTED || !shouldStayConnected
+                it == ConnectionStatus.CONNECTED ||
+                    it == ConnectionStatus.ERROR ||
+                    !shouldStayConnected
             }
-            activeSession?.takeIf { !it.isClosed() }
+            activeSocket?.takeIf { it.isSetupComplete }
         } catch (_: Exception) {
             null
         }
@@ -410,23 +396,28 @@ class GeminiLiveCallManager(
 
     private fun triggerImmediateReconnect() {
         enterReconnectingState()
-        val session = activeSession
-        activeSession = null
+        val socket = activeSocket
+        activeSocket = null
         scope.launch {
             try {
-                session?.close()
+                socket?.close()
             } catch (_: Exception) {}
         }
     }
 
     fun sendMicAudio(pcmBytes: ByteArray) {
-        val session = activeSession ?: return
-        if (currentMode != LiveMode.CALL || _connectionStatus.value != ConnectionStatus.CONNECTED) return
+        val socket = activeSocket ?: return
+        if (currentMode != LiveMode.CALL ||
+            !socket.isSetupComplete ||
+            _connectionStatus.value != ConnectionStatus.CONNECTED
+        ) {
+            return
+        }
         scope.launch {
             try {
                 sendMutex.withLock {
-                    if (activeSession === session && !session.isClosed()) {
-                        session.sendAudioRealtime(InlineData(pcmBytes, AUDIO_MIME_TYPE))
+                    if (activeSocket === socket && socket.isSetupComplete) {
+                        socket.sendRealtimeAudio(pcmBytes)
                     }
                 }
             } catch (e: CancellationException) {
@@ -438,13 +429,18 @@ class GeminiLiveCallManager(
     }
 
     fun sendCameraFrame(jpegBytes: ByteArray) {
-        val session = activeSession ?: return
-        if (currentMode != LiveMode.CALL || _connectionStatus.value != ConnectionStatus.CONNECTED) return
+        val socket = activeSocket ?: return
+        if (currentMode != LiveMode.CALL ||
+            !socket.isSetupComplete ||
+            _connectionStatus.value != ConnectionStatus.CONNECTED
+        ) {
+            return
+        }
         scope.launch {
             try {
                 sendMutex.withLock {
-                    if (activeSession === session && !session.isClosed()) {
-                        session.sendVideoRealtime(InlineData(jpegBytes, VIDEO_MIME_TYPE))
+                    if (activeSocket === socket && socket.isSetupComplete) {
+                        socket.sendRealtimeVideo(jpegBytes)
                     }
                 }
             } catch (e: CancellationException) {
@@ -461,14 +457,14 @@ class GeminiLiveCallManager(
         connectionLoopJob?.cancel()
         connectionLoopJob = null
 
-        val session = activeSession
-        activeSession = null
+        val socket = activeSocket
+        activeSocket = null
         _connectionStatus.value = ConnectionStatus.IDLE
 
-        if (session != null) {
+        if (socket != null) {
             scope.launch {
                 try {
-                    session.close()
+                    socket.close()
                 } catch (_: Exception) {}
             }
         }
