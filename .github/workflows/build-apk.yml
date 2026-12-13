@@ -33,6 +33,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Restore stable debug keystore
+        run: base64 -d debug.keystore.b64 > debug.keystore
+
       - name: Ensure debug keystore exists for debug signing
         run: |
           if [ ! -f debug.keystore ]; then
