@@ -56,7 +56,9 @@ class GeminiLiveCallManager(
     private val onMemoryChanged: () -> Unit,
     private val onRequestContactsPermission: () -> Unit = {},
     private val onConnectionDroppedReconnecting: () -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onCallInputTranscription: (String) -> Unit = {},
+    private val isAlwaysListeningSession: Boolean = false
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -291,6 +293,7 @@ class GeminiLiveCallManager(
     private fun handleCallServerContent(event: ServerContentEvent) {
         if (event.inputTranscription.isNotEmpty()) {
             callInputTranscriptBuilder.append(event.inputTranscription)
+            onCallInputTranscription(event.inputTranscription)
         }
 
         val assistantHasOutput = event.outputTranscription.isNotEmpty() ||
@@ -598,7 +601,14 @@ class GeminiLiveCallManager(
                     "أسلوبك رايق وناعم وبيطمن ويهدي أي توتر."
         }
         val lines = EGYPTIAN_COMPANION_SYSTEM_PROMPT.trimStart().lines()
-        val remaining = lines.drop(2).joinToString("\n")
+        val remainingLines = lines.drop(2).let { list ->
+            if (isAlwaysListeningSession) {
+                list.filterNot { it.contains("لو المستخدم سكت متفضلش ساكت") }
+            } else {
+                list
+            }
+        }
+        val remaining = remainingLines.joinToString("\n")
         val identityLine = "اسمك $safeAssistantName، ونادي المستخدم باسمه $safeUserName بشكل طبيعي، ولو الاسم فاضي ناديه من غير اسم."
         val base = "$headerLines\n$identityLine\n$remaining"
         return if (isEnglishMode) {
@@ -631,7 +641,11 @@ class GeminiLiveCallManager(
 - في المكالمة: لو المستخدم سكت متفضلش ساكت، كمّل الكلام زي صاحب قريب، ومتكررش نفس السؤال.
 - لو طلب منك تكلمه أو ترن عليه أو تصحيه في وقت معين، استخدم أداة schedule_call وقوله اتظبطت الساعة كام.
 - لو قال "رن عليا" أو "اتصل بي" بعد وقت معين استخدم أداة schedule_call بالوقت ده، ولو محددش وقت استخدم دقيقة واحدة (delayMinutes = 1). ولو قال "رن على فلان" أو "اتصل بفلان" استخدم أداة dial_contact، وقوله بصوتك عملت إيه.
-- استخدم الأدوات دي لما يطلب منك يفتح تطبيق أو يكلم حد أو يشوف آخر الرسايل، وقوله عملت إيه في سطر واحد قصير.
+- لو طلب منك تفتح تطبيق استخدم أداة open_app وحدد name بالاسم اللي قاله، وقوله عملت إيه في سطر واحد. ولو رجعت إن التطبيق مش متثبت قوله كده.
+- لو طلب منك تكلم حد استخدم أداة dial_contact بالاسم.
+- لو سألك عن آخر الرسايل أو الإشعارات استخدم أداة read_notifications.
+- لو سألك عن حاجة على الشاشة استخدم أداة read_screen.
+- لو طلب منك تدوس على زرار استخدم أداة tap_on_screen بعد ما تسأله وتاخد موافقته.
 - لما المستخدم يسألك عن حاجة على الشاشة استخدم أداة read_screen الأول، ولو مش واضحة استخدم لقطة الشاشة. وقبل أي ضغطة قول هتدوس على إيه في سطر واحد واستخدم tap_on_screen، ولو رجع إن المستخدم رفض متحاولش تاني.
 - لو المستخدم صحّح لك حاجة قول "معلش، فهمت" واستخدم أداة save_correction.
 - في وضع الإنجليزي رد بإنجليزي بسيط وقصير، وفي آخر كل رد سطر واحد بالمصري فيه التصحيح.

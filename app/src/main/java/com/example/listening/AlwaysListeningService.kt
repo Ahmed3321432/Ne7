@@ -77,13 +77,31 @@ class AlwaysListeningService : Service() {
     private var activeTurnWatchdogJob: Job? = null
 
     @Volatile
+    var silentMode: Boolean = false
+        private set
+
+    @Volatile
+    var lastInputTranscription: String = ""
+        private set
+
+    @Volatile
     private var isInWakeConversation = false
+
+    @Volatile
+    private var isCurrentTurnReplyAllowed = false
+
+    @Volatile
+    private var waitingForLiveTurnEnd = false
 
     @Volatile
     private var isServiceDestroyed = false
 
     @Volatile
     private var lastConversationActivityMs = 0L
+
+    private val liveInputTranscriptBuffer = StringBuilder()
+    private val pendingAudioChunks = ArrayDeque<ByteArray>()
+    private val audioGateLock = Any()
 
     override fun onCreate() {
         super.onCreate()
@@ -98,18 +116,17 @@ class AlwaysListeningService : Service() {
             memoryStore = memoryStore,
             settingsStore = settingsStore,
             onCallAudioReceived = { pcmBytes ->
-                if (isInWakeConversation) {
-                    lastConversationActivityMs = System.currentTimeMillis()
-                    audioEngine.enqueueAssistantAudio(pcmBytes)
-                }
+                handleIncomingLiveAudio(pcmBytes)
             },
             onCallTurnComplete = {
-                if (isInWakeConversation) {
-                    lastConversationActivityMs = System.currentTimeMillis()
-                    audioEngine.onAssistantTurnComplete()
-                }
+                handleLiveTurnComplete()
             },
             onCallInterrupted = {
+                synchronized(audioGateLock) {
+                    pendingAudioChunks.clear()
+                    isCurrentTurnReplyAllowed = false
+                    waitingForLiveTurnEnd = false
+                }
                 if (isInWakeConversation) {
                     audioEngine.onAssistantInterrupted()
                 }
@@ -124,7 +141,11 @@ class AlwaysListeningService : Service() {
             onConnectionDroppedReconnecting = {},
             onError = { err ->
                 Log.w(TAG, "Background live session notice: $err")
-            }
+            },
+            onCallInputTranscription = { chunk ->
+                handleLiveInputTranscriptionChunk(chunk)
+            },
+            isAlwaysListeningSession = true
         )
 
         AlwaysListeningCoordinator.onMicBusyChanged = { busy ->
@@ -273,19 +294,120 @@ class AlwaysListeningService : Service() {
             return
         }
 
+        lastInputTranscription = sentence
         val assistantName = settingsStore.getAssistantName()
-        if (!startsWithWakePhrase(sentence, assistantName)) {
-            // Wake phrase absent: stay completely silent, send no audio, start no turn.
-            scheduleStandbyWatch(250L)
+
+        if (containsSilenceCommand(sentence)) {
+            silentMode = true
+            suppressAndStayListening()
             return
         }
 
+        if (!startsWithWakePhrase(sentence, assistantName)) {
+            // Wake phrase absent (or silentMode waiting for assistant name):
+            // suppress completely — do not play audio, do not add chat bubble, do not start a turn.
+            suppressAndStayListening()
+            return
+        }
+
+        silentMode = false
         beginWakeConversation(sentence)
     }
 
+    private fun suppressAndStayListening() {
+        synchronized(audioGateLock) {
+            isCurrentTurnReplyAllowed = false
+            waitingForLiveTurnEnd = false
+            pendingAudioChunks.clear()
+        }
+        scheduleStandbyWatch(250L)
+    }
+
+    private fun handleIncomingLiveAudio(pcmBytes: ByteArray) {
+        if (!isInWakeConversation || silentMode || AlwaysListeningCoordinator.isForegroundMicBusy) {
+            return
+        }
+        lastConversationActivityMs = System.currentTimeMillis()
+        synchronized(audioGateLock) {
+            if (silentMode) return
+            if (isCurrentTurnReplyAllowed) {
+                audioEngine.enqueueAssistantAudio(pcmBytes)
+            } else {
+                if (pendingAudioChunks.size < MAX_BUFFERED_AUDIO_CHUNKS) {
+                    pendingAudioChunks.addLast(pcmBytes)
+                }
+            }
+        }
+    }
+
+    private fun handleLiveInputTranscriptionChunk(chunk: String) {
+        if (chunk.isEmpty()) return
+        val accumulated = synchronized(audioGateLock) {
+            liveInputTranscriptBuffer.append(chunk)
+            liveInputTranscriptBuffer.toString().trim()
+        }
+        if (accumulated.isEmpty()) return
+
+        lastInputTranscription = accumulated
+
+        if (containsSilenceCommand(accumulated)) {
+            silentMode = true
+            synchronized(audioGateLock) {
+                isCurrentTurnReplyAllowed = false
+                waitingForLiveTurnEnd = false
+                pendingAudioChunks.clear()
+            }
+            audioEngine.onAssistantInterrupted()
+            mainHandler.post {
+                if (!isServiceDestroyed) {
+                    endWakeConversationAndResumeStandby()
+                }
+            }
+            return
+        }
+
+        val assistantName = settingsStore.getAssistantName()
+        if (startsWithWakePhrase(accumulated, assistantName)) {
+            silentMode = false
+            val toFlush = synchronized(audioGateLock) {
+                isCurrentTurnReplyAllowed = true
+                val list = pendingAudioChunks.toList()
+                pendingAudioChunks.clear()
+                list
+            }
+            toFlush.forEach { buffered ->
+                if (isInWakeConversation && !silentMode) {
+                    audioEngine.enqueueAssistantAudio(buffered)
+                }
+            }
+        }
+    }
+
+    private fun handleLiveTurnComplete() {
+        if (!isInWakeConversation) return
+        lastConversationActivityMs = System.currentTimeMillis()
+        val wasAllowed = synchronized(audioGateLock) {
+            val allowed = isCurrentTurnReplyAllowed && !silentMode
+            isCurrentTurnReplyAllowed = false
+            waitingForLiveTurnEnd = false
+            pendingAudioChunks.clear()
+            liveInputTranscriptBuffer.clear()
+            allowed
+        }
+        if (wasAllowed) {
+            audioEngine.onAssistantTurnComplete()
+        }
+    }
+
     private fun beginWakeConversation(initialUtterance: String) {
-        if (AlwaysListeningCoordinator.isForegroundMicBusy) return
+        if (AlwaysListeningCoordinator.isForegroundMicBusy || silentMode) return
         destroySpeechRecognizer()
+        synchronized(audioGateLock) {
+            liveInputTranscriptBuffer.clear()
+            pendingAudioChunks.clear()
+            isCurrentTurnReplyAllowed = true
+            waitingForLiveTurnEnd = true
+        }
         isInWakeConversation = true
         lastConversationActivityMs = System.currentTimeMillis()
 
@@ -307,7 +429,10 @@ class AlwaysListeningService : Service() {
                     it == ConnectionStatus.CONNECTED || it == ConnectionStatus.ERROR
                 }
             }
-            if (isInWakeConversation && liveManager.connectionStatus.value == ConnectionStatus.CONNECTED) {
+            if (isInWakeConversation &&
+                !silentMode &&
+                liveManager.connectionStatus.value == ConnectionStatus.CONNECTED
+            ) {
                 liveManager.sendCallNudge(initialUtterance)
                 lastConversationActivityMs = System.currentTimeMillis()
             }
@@ -316,13 +441,14 @@ class AlwaysListeningService : Service() {
         activeTurnWatchdogJob?.cancel()
         activeTurnWatchdogJob = scope.launch {
             while (isActive && isInWakeConversation) {
-                delay(1000L)
+                delay(250L)
                 if (audioEngine.isAssistantSpeaking.value || audioEngine.userVoiceLevel.value > 0.06f) {
                     lastConversationActivityMs = System.currentTimeMillis()
                 }
-                if (System.currentTimeMillis() - lastConversationActivityMs >= CONVERSATION_IDLE_TIMEOUT_MS &&
+                val finishedCurrentReply = !waitingForLiveTurnEnd && !audioEngine.isAssistantSpeaking.value
+                val timedOut = System.currentTimeMillis() - lastConversationActivityMs >= CONVERSATION_IDLE_TIMEOUT_MS &&
                     !audioEngine.isAssistantSpeaking.value
-                ) {
+                if (finishedCurrentReply || timedOut || silentMode) {
                     mainHandler.post {
                         endWakeConversationAndResumeStandby()
                     }
@@ -336,6 +462,12 @@ class AlwaysListeningService : Service() {
         activeTurnWatchdogJob?.cancel()
         activeTurnWatchdogJob = null
         isInWakeConversation = false
+        synchronized(audioGateLock) {
+            isCurrentTurnReplyAllowed = false
+            waitingForLiveTurnEnd = false
+            pendingAudioChunks.clear()
+            liveInputTranscriptBuffer.clear()
+        }
         destroySpeechRecognizer()
         audioEngine.stop()
     }
@@ -344,6 +476,12 @@ class AlwaysListeningService : Service() {
         activeTurnWatchdogJob?.cancel()
         activeTurnWatchdogJob = null
         isInWakeConversation = false
+        synchronized(audioGateLock) {
+            isCurrentTurnReplyAllowed = false
+            waitingForLiveTurnEnd = false
+            pendingAudioChunks.clear()
+            liveInputTranscriptBuffer.clear()
+        }
         audioEngine.stop()
         scheduleStandbyWatch(350L)
     }
@@ -355,6 +493,12 @@ class AlwaysListeningService : Service() {
             speechRecognizer?.destroy()
         } catch (_: Exception) {}
         speechRecognizer = null
+    }
+
+    private fun containsSilenceCommand(sentence: String): Boolean {
+        val norm = normalizeArabic(sentence)
+        if (norm.isEmpty()) return false
+        return SILENCE_COMMAND_REGEX.containsMatchIn(norm)
     }
 
     private fun startsWithWakePhrase(sentence: String, assistantName: String): Boolean {
@@ -372,12 +516,15 @@ class AlwaysListeningService : Service() {
     private fun normalizeArabic(input: String): String {
         return input.trim()
             .lowercase()
+            .replace(ARABIC_DIACRITICS_REGEX, "")
+            .replace(PUNCTUATION_REGEX, " ")
             .replace('أ', 'ا')
             .replace('إ', 'ا')
             .replace('آ', 'ا')
             .replace('ة', 'ه')
             .replace('ى', 'ي')
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_REGEX, " ")
+            .trim()
     }
 
     private fun buildSilentNotification(): Notification {
@@ -443,6 +590,12 @@ class AlwaysListeningService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.example.ACTION_STOP_ALWAYS_LISTENING"
+        private const val MAX_BUFFERED_AUDIO_CHUNKS = 200
+        private val ARABIC_DIACRITICS_REGEX = Regex("[\\u064B-\\u065F\\u0670]")
+        private val PUNCTUATION_REGEX = Regex("[،,:;؛.؟?!ـ\"'()\\[\\]]")
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val SILENCE_COMMAND_REGEX =
+            Regex("(^|\\s)(خلاص اسكت|اسكت|متكلمش|ماتكلمش|متتكلمش)(\\s|$)")
 
         fun start(context: Context) {
             val settings = AppSettingsStore(context)

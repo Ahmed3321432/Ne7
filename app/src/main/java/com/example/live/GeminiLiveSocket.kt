@@ -414,89 +414,94 @@ class GeminiLiveSocket(
     private fun handleToolCall(toolCall: JSONObject) {
         val functionCalls = toolCall.optJSONArray("functionCalls") ?: return
         toolScope.launch {
-            val functionResponses = JSONArray()
+            runCatching {
+                val functionResponses = JSONArray()
 
-            for (i in 0 until functionCalls.length()) {
-                val fc = functionCalls.optJSONObject(i) ?: continue
-                val callId = fc.optString("id")
-                val name = fc.optString("name")
-                val args = fc.optJSONObject("args")
+                for (i in 0 until functionCalls.length()) {
+                    val fc = functionCalls.optJSONObject(i) ?: continue
+                    val callId = fc.optString("id")
+                    val name = fc.optString("name")
+                    val args = fc.optJSONObject("args")
 
-                val resultText: String? = when (name) {
-                    "schedule_call" -> {
-                        val rawDelay = args?.optDouble("delayMinutes", 1.0) ?: 1.0
-                        val delayMinutes = if (rawDelay.isNaN()) 1 else rawDelay.toInt().coerceAtLeast(1)
-                        val reason = args?.optString("reason", "").orEmpty()
-                        CallScheduler.schedule(appContext, delayMinutes, reason)
-                        onScheduledCallsChanged()
-                        "تم جدولة المكالمة بعد $delayMinutes دقيقة"
-                    }
-
-                    "save_correction" -> {
-                        val text = args?.optString("text", "").orEmpty().trim()
-                        if (text.isNotEmpty()) {
-                            MemoryStore(appContext).addTagged(text, CORRECTION_TAG)
-                            onMemoryChanged()
-                        }
-                        "تم حفظ التصحيح"
-                    }
-
-                    "open_app" -> {
-                        val appName = args?.optString("name", "").orEmpty()
-                        DeviceActionsHelper.openApp(appContext, appName)
-                    }
-
-                    "dial_contact" -> {
-                        val contactName = args?.optString("name", "").orEmpty()
-                        DeviceActionsHelper.dialContact(
-                            context = appContext,
-                            rawName = contactName,
-                            onRequestContactsPermission = onRequestContactsPermission
-                        )
-                    }
-
-                    "read_notifications" -> {
-                        val rawCount = args?.optDouble("count", 5.0) ?: 5.0
-                        val count = if (rawCount.isNaN()) 5 else rawCount.toInt()
-                        DeviceActionsHelper.readNotifications(appContext, count)
-                    }
-
-                    "read_screen" -> {
-                        val service = ScreenReaderService.instance
-                        if (service == null) {
-                            "خدمة قراءة الشاشة مش متفعّلة من الإعدادات"
-                        } else {
-                            val visible = service.readVisibleText()
-                            val screenshotJpeg = service.takeScreenBitmap()
-                            if (screenshotJpeg != null && screenshotJpeg.isNotEmpty()) {
-                                sendRealtimeVideo(screenshotJpeg)
+                    val resultText: String? = runCatching {
+                        when (name) {
+                            "schedule_call" -> {
+                                val rawDelay = args?.optDouble("delayMinutes", 1.0) ?: 1.0
+                                val delayMinutes = if (rawDelay.isNaN()) 1 else rawDelay.toInt().coerceAtLeast(1)
+                                val reason = args?.optString("reason", "").orEmpty()
+                                CallScheduler.schedule(appContext, delayMinutes, reason)
+                                onScheduledCallsChanged()
+                                "تم جدولة المكالمة بعد $delayMinutes دقيقة"
                             }
-                            visible.ifBlank { "مفيش كلام واضح على الشاشة، وبعت لك صورة للشاشة" }
+
+                            "save_correction" -> {
+                                val text = args?.optString("text", "").orEmpty().trim()
+                                if (text.isNotEmpty()) {
+                                    MemoryStore(appContext).addTagged(text, CORRECTION_TAG)
+                                    onMemoryChanged()
+                                }
+                                "تم حفظ التصحيح"
+                            }
+
+                            "open_app" -> {
+                                val appName = args?.optString("name", "").orEmpty()
+                                DeviceActionsHelper.openApp(appContext, appName)
+                            }
+
+                            "dial_contact" -> {
+                                val contactName = args?.optString("name", "").orEmpty()
+                                DeviceActionsHelper.dialContact(
+                                    context = appContext,
+                                    rawName = contactName,
+                                    onRequestContactsPermission = onRequestContactsPermission
+                                )
+                            }
+
+                            "read_notifications" -> {
+                                val rawCount = args?.optDouble("count", 5.0) ?: 5.0
+                                val count = if (rawCount.isNaN()) 5 else rawCount.toInt()
+                                DeviceActionsHelper.readNotifications(appContext, count)
+                            }
+
+                            "read_screen" -> {
+                                val service = ScreenReaderService.instance
+                                if (service == null) {
+                                    "خدمة قراءة الشاشة مش متفعّلة من الإعدادات"
+                                } else {
+                                    val visible = service.readVisibleText()
+                                    val screenshotJpeg = service.takeScreenBitmap()
+                                    if (screenshotJpeg != null && screenshotJpeg.isNotEmpty()) {
+                                        sendRealtimeVideo(screenshotJpeg)
+                                    }
+                                    visible.ifBlank { "مفيش كلام واضح على الشاشة، وبعت لك صورة للشاشة" }
+                                }
+                            }
+
+                            "tap_on_screen" -> {
+                                handleTapOnScreen(args?.optString("label", "").orEmpty())
+                            }
+
+                            else -> "مش عرفت أنفذ الطلب"
                         }
-                    }
+                    }.getOrElse { "مش عرفت أنفذ الطلب: ${it.message ?: "خطأ"}" }
 
-                    "tap_on_screen" -> {
-                        handleTapOnScreen(args?.optString("label", "").orEmpty())
-                    }
-
-                    else -> null
-                }
-
-                if (resultText != null) {
                     val responseObj = JSONObject()
                         .put("id", callId)
                         .put("name", name)
                         .put("response", JSONObject().put("result", resultText))
                     functionResponses.put(responseObj)
                 }
-            }
 
-            if (functionResponses.length() > 0) {
-                val payload = JSONObject().put(
-                    "toolResponse",
-                    JSONObject().put("functionResponses", functionResponses)
-                ).toString()
-                webSocket?.send(payload)
+                if (functionResponses.length() > 0) {
+                    val ws = webSocket ?: return@runCatching
+                    val payload = JSONObject().put(
+                        "toolResponse",
+                        JSONObject().put("functionResponses", functionResponses)
+                    ).toString()
+                    ws.send(payload)
+                }
+            }.onFailure {
+                Log.w(TAG, "Failed handling toolCall", it)
             }
         }
     }
