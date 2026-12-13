@@ -8,14 +8,16 @@ import android.util.Log
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
-private const val TAG = "HiddenFrontCamera"
+private const val TAG = "CallCameraController"
 private const val FRAME_INTERVAL_MS = 1000L
 private const val MAX_DIMENSION_PX = 480
 private const val JPEG_QUALITY = 60
@@ -24,6 +26,10 @@ class HiddenFrontCameraController(private val context: Context) {
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var analysisExecutor: ExecutorService? = null
+    private var boundLifecycleOwner: LifecycleOwner? = null
+    private var previewView: PreviewView? = null
+    private var frameCallback: ((ByteArray) -> Unit)? = null
+    private var unavailableCallback: (() -> Unit)? = null
 
     @Volatile
     private var lastSentTimestampMs: Long = 0L
@@ -31,32 +37,102 @@ class HiddenFrontCameraController(private val context: Context) {
     @Volatile
     private var isRunning: Boolean = false
 
+    @Volatile
+    private var isCameraEnabled: Boolean = true
+
+    @Volatile
+    private var useFrontCamera: Boolean = true
+
     fun start(
         lifecycleOwner: LifecycleOwner,
+        frontCamera: Boolean = true,
+        enabled: Boolean = true,
         onFrameJpeg: (ByteArray) -> Unit,
         onUnavailable: () -> Unit
     ) {
-        if (isRunning) return
-        isRunning = true
+        boundLifecycleOwner = lifecycleOwner
+        useFrontCamera = frontCamera
+        isCameraEnabled = enabled
+        frameCallback = onFrameJpeg
+        unavailableCallback = onUnavailable
         lastSentTimestampMs = 0L
+        isRunning = enabled
 
+        if (!enabled) {
+            unbindOnly()
+            return
+        }
+
+        requestBind()
+    }
+
+    fun attachPreviewView(view: PreviewView?) {
+        val changed = previewView !== view
+        previewView = view
+        if (changed && isRunning && isCameraEnabled && boundLifecycleOwner != null) {
+            requestBind()
+        }
+    }
+
+    fun setFrontCamera(front: Boolean) {
+        if (useFrontCamera == front) return
+        useFrontCamera = front
+        if (isRunning && isCameraEnabled && boundLifecycleOwner != null) {
+            requestBind()
+        }
+    }
+
+    fun setEnabled(enabled: Boolean) {
+        isCameraEnabled = enabled
+        if (!enabled) {
+            isRunning = false
+            unbindOnly()
+        } else if (boundLifecycleOwner != null && frameCallback != null) {
+            isRunning = true
+            lastSentTimestampMs = 0L
+            requestBind()
+        }
+    }
+
+    private fun requestBind() {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         val mainExecutor = ContextCompat.getMainExecutor(context)
 
         providerFuture.addListener({
-            if (!isRunning) return@addListener
+            if (!isRunning || !isCameraEnabled) return@addListener
+            val owner = boundLifecycleOwner ?: return@addListener
+            val onFrame = frameCallback ?: return@addListener
+
             try {
                 val provider = providerFuture.get()
-                if (!provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
-                    Log.w(TAG, "No front camera available on device.")
-                    stop()
-                    onUnavailable()
-                    return@addListener
+                cameraProvider = provider
+
+                val primarySelector = if (useFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                val fallbackSelector = if (useFrontCamera) {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
                 }
 
-                cameraProvider = provider
-                val executor = Executors.newSingleThreadExecutor()
-                analysisExecutor = executor
+                val selector = when {
+                    provider.hasCamera(primarySelector) -> primarySelector
+                    provider.hasCamera(fallbackSelector) -> fallbackSelector
+                    else -> {
+                        Log.w(TAG, "No camera available on device.")
+                        stop()
+                        unavailableCallback?.invoke()
+                        return@addListener
+                    }
+                }
+
+                if (analysisExecutor == null || analysisExecutor?.isShutdown == true) {
+                    analysisExecutor = Executors.newSingleThreadExecutor()
+                }
+                val executor = analysisExecutor!!
 
                 val imageAnalysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -64,22 +140,40 @@ class HiddenFrontCameraController(private val context: Context) {
                     .build()
 
                 imageAnalysis.setAnalyzer(executor) { imageProxy ->
-                    processFrame(imageProxy, onFrameJpeg)
+                    processFrame(imageProxy, onFrame)
                 }
 
                 provider.unbindAll()
-                provider.bindToLifecycle(
-                    lifecycleOwner,
-                    CameraSelector.DEFAULT_FRONT_CAMERA,
-                    imageAnalysis
-                )
-                Log.d(TAG, "Hidden front camera bound successfully (no preview surface).")
+
+                val attachedPreview = previewView
+                if (attachedPreview != null) {
+                    val preview = Preview.Builder().build().apply {
+                        surfaceProvider = attachedPreview.surfaceProvider
+                    }
+                    provider.bindToLifecycle(owner, selector, preview, imageAnalysis)
+                } else {
+                    provider.bindToLifecycle(owner, selector, imageAnalysis)
+                }
+
+                Log.d(TAG, "CameraX bound (front=$useFrontCamera, preview=${attachedPreview != null}).")
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to bind hidden front camera", e)
+                Log.e(TAG, "Failed to bind CameraX", e)
                 stop()
-                onUnavailable()
+                unavailableCallback?.invoke()
             }
         }, mainExecutor)
+    }
+
+    private fun unbindOnly() {
+        try {
+            ContextCompat.getMainExecutor(context).execute {
+                try {
+                    cameraProvider?.unbindAll()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error unbinding camera provider", e)
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     private fun processFrame(
@@ -87,7 +181,7 @@ class HiddenFrontCameraController(private val context: Context) {
         onFrameJpeg: (ByteArray) -> Unit
     ) {
         try {
-            if (!isRunning) return
+            if (!isRunning || !isCameraEnabled) return
             val now = SystemClock.elapsedRealtime()
             if (now - lastSentTimestampMs < FRAME_INTERVAL_MS) {
                 return
@@ -102,7 +196,7 @@ class HiddenFrontCameraController(private val context: Context) {
             if (!rawBitmap.isRecycled) {
                 rawBitmap.recycle()
             }
-            if (jpegBytes.isNotEmpty()) {
+            if (jpegBytes.isNotEmpty() && isRunning && isCameraEnabled) {
                 onFrameJpeg(jpegBytes)
             }
         } catch (e: Exception) {
@@ -148,15 +242,11 @@ class HiddenFrontCameraController(private val context: Context) {
 
     fun stop() {
         isRunning = false
-        try {
-            ContextCompat.getMainExecutor(context).execute {
-                try {
-                    cameraProvider?.unbindAll()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error unbinding camera provider", e)
-                }
-            }
-        } catch (_: Exception) {}
+        boundLifecycleOwner = null
+        frameCallback = null
+        unavailableCallback = null
+        previewView = null
+        unbindOnly()
 
         try {
             analysisExecutor?.shutdownNow()

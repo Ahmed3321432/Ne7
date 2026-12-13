@@ -1,8 +1,10 @@
 package com.example.live
 
+import android.content.Context
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
+import com.example.calls.CallScheduler
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -29,14 +31,21 @@ data class ServerContentEvent(
 )
 
 class GeminiLiveSocket(
+    context: Context,
     private val apiKey: String,
     private val systemPrompt: String,
+    private val voiceName: String = "Puck",
+    private val corrections: List<String> = emptyList(),
+    private val memoryFacts: List<String> = emptyList(),
     private val onSetupComplete: () -> Unit,
     private val onServerContent: (ServerContentEvent) -> Unit,
     private val onGoAway: () -> Unit,
+    private val onScheduledCallsChanged: () -> Unit,
+    private val onMemoryChanged: () -> Unit,
     private val onFatalFailure: (errorMessage: String) -> Unit,
     private val onDisconnected: (reason: String?) -> Unit
 ) {
+    private val appContext = context.applicationContext
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -121,16 +130,72 @@ class GeminiLiveSocket(
     }
 
     private fun buildSetupJson(): String {
-        val prebuiltVoice = JSONObject().put("voiceName", "Puck")
+        val prebuiltVoice = JSONObject().put("voiceName", voiceName)
         val voiceConfig = JSONObject().put("prebuiltVoiceConfig", prebuiltVoice)
         val speechConfig = JSONObject().put("voiceConfig", voiceConfig)
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
             .put("speechConfig", speechConfig)
 
+        val newestFacts = memoryFacts.takeLast(40)
+        val effectivePrompt = if (corrections.isEmpty() && newestFacts.isEmpty()) {
+            systemPrompt
+        } else {
+            buildString {
+                append(systemPrompt.trimEnd())
+                append("\n\nحاجات تعرفها عن المستخدم:\n")
+                if (corrections.isNotEmpty()) {
+                    append("صحّح لي واتزم بيها ومتكررهاش:\n")
+                    corrections.forEach { correction ->
+                        append("- ").append(correction).append('\n')
+                    }
+                }
+                newestFacts.forEach { fact ->
+                    append("- ").append(fact).append('\n')
+                }
+            }.trimEnd()
+        }
+
         val systemInstruction = JSONObject().put(
             "parts",
-            JSONArray().put(JSONObject().put("text", systemPrompt))
+            JSONArray().put(JSONObject().put("text", effectivePrompt))
+        )
+
+        val delayProp = JSONObject()
+            .put("type", "INTEGER")
+            .put("description", "بعد كام دقيقة يرن")
+        val reasonProp = JSONObject()
+            .put("type", "STRING")
+            .put("description", "سبب المكالمة")
+        val scheduleProps = JSONObject()
+            .put("delayMinutes", delayProp)
+            .put("reason", reasonProp)
+        val scheduleParams = JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", scheduleProps)
+            .put("required", JSONArray().put("delayMinutes"))
+        val scheduleCallDecl = JSONObject()
+            .put("name", "schedule_call")
+            .put("description", "جدول مكالمة من مساعدي للمستخدم بعد عدد دقايق")
+            .put("parameters", scheduleParams)
+
+        val correctionTextProp = JSONObject()
+            .put("type", "STRING")
+            .put("description", "نص التصحيح اللي المستخدم قاله")
+        val correctionParams = JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", JSONObject().put("text", correctionTextProp))
+            .put("required", JSONArray().put("text"))
+        val saveCorrectionDecl = JSONObject()
+            .put("name", "save_correction")
+            .put("description", "احفظ تصحيح من المستخدم عشان متكررش الغلط تاني")
+            .put("parameters", correctionParams)
+
+        val declarations = JSONArray()
+            .put(scheduleCallDecl)
+            .put(saveCorrectionDecl)
+        val toolsArray = JSONArray().put(
+            JSONObject().put("functionDeclarations", declarations)
         )
 
         val setup = JSONObject()
@@ -139,6 +204,7 @@ class GeminiLiveSocket(
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
             .put("systemInstruction", systemInstruction)
+            .put("tools", toolsArray)
 
         return JSONObject().put("setup", setup).toString()
     }
@@ -172,6 +238,10 @@ class GeminiLiveSocket(
 
             if (root.has("goAway")) {
                 onGoAway()
+            }
+
+            root.optJSONObject("toolCall")?.let { toolCall ->
+                handleToolCall(toolCall)
             }
 
             val serverContent = root.optJSONObject("serverContent") ?: return
@@ -227,6 +297,58 @@ class GeminiLiveSocket(
             )
         } catch (e: Exception) {
             Log.w(TAG, "Failed parsing WebSocket JSON frame", e)
+        }
+    }
+
+    private fun handleToolCall(toolCall: JSONObject) {
+        val functionCalls = toolCall.optJSONArray("functionCalls") ?: return
+        val functionResponses = JSONArray()
+
+        for (i in 0 until functionCalls.length()) {
+            val fc = functionCalls.optJSONObject(i) ?: continue
+            val callId = fc.optString("id")
+            val name = fc.optString("name")
+            val args = fc.optJSONObject("args")
+
+            when (name) {
+                "schedule_call" -> {
+                    val delayMinutes = args?.optDouble("delayMinutes", 1.0)
+                        ?.toInt()
+                        ?.coerceAtLeast(1)
+                        ?: 1
+                    val reason = args?.optString("reason", "").orEmpty()
+
+                    CallScheduler.schedule(appContext, delayMinutes, reason)
+                    onScheduledCallsChanged()
+
+                    val responseObj = JSONObject()
+                        .put("id", callId)
+                        .put("name", "schedule_call")
+                        .put("response", JSONObject().put("result", "تم جدولة المكالمة"))
+                    functionResponses.put(responseObj)
+                }
+
+                "save_correction" -> {
+                    val text = args?.optString("text", "").orEmpty().trim()
+                    if (text.isNotEmpty()) {
+                        MemoryStore(appContext).addTagged(text, CORRECTION_TAG)
+                        onMemoryChanged()
+                    }
+                    val responseObj = JSONObject()
+                        .put("id", callId)
+                        .put("name", "save_correction")
+                        .put("response", JSONObject().put("result", "تم حفظ التصحيح"))
+                    functionResponses.put(responseObj)
+                }
+            }
+        }
+
+        if (functionResponses.length() > 0) {
+            val payload = JSONObject().put(
+                "toolResponse",
+                JSONObject().put("functionResponses", functionResponses)
+            ).toString()
+            webSocket?.send(payload)
         }
     }
 

@@ -141,6 +141,15 @@ class LiveAudioEngine(private val context: Context) {
         }
     }
 
+    fun speakArabicText(text: String) {
+        if (!ttsReady || text.isBlank()) return
+        try {
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "assistant_tts_${System.currentTimeMillis()}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to speak Arabic text", e)
+        }
+    }
+
     fun setMuted(muted: Boolean) {
         _isMuted.value = muted
         if (muted) {
@@ -161,6 +170,10 @@ class LiveAudioEngine(private val context: Context) {
         startMicRecording(onMicChunk)
         startPlaybackTailMonitor()
     }
+
+    private var preDrivingSpeakerphoneOn: Boolean = false
+    private var preDrivingCommunicationDevice: android.media.AudioDeviceInfo? = null
+    private var drivingSpeakerApplied: Boolean = false
 
     private fun configureCallAudioRouting() {
         try {
@@ -184,8 +197,53 @@ class LiveAudioEngine(private val context: Context) {
         }
     }
 
+    fun setDrivingSpeakerRouting(enabled: Boolean) {
+        try {
+            if (enabled) {
+                if (!drivingSpeakerApplied) {
+                    @Suppress("DEPRECATION")
+                    preDrivingSpeakerphoneOn = audioManager.isSpeakerphoneOn
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        preDrivingCommunicationDevice = audioManager.communicationDevice
+                    }
+                    drivingSpeakerApplied = true
+                }
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                        it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) {
+                        audioManager.setCommunicationDevice(speaker)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = true
+                }
+            } else if (drivingSpeakerApplied) {
+                drivingSpeakerApplied = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val prevDevice = preDrivingCommunicationDevice
+                    preDrivingCommunicationDevice = null
+                    if (prevDevice != null) {
+                        audioManager.setCommunicationDevice(prevDevice)
+                    } else {
+                        configureCallAudioRouting()
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = preDrivingSpeakerphoneOn
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not update driving speakerphone routing", e)
+        }
+    }
+
     private fun restoreAudioRouting() {
         try {
+            drivingSpeakerApplied = false
+            preDrivingCommunicationDevice = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
             } else {

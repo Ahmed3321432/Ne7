@@ -42,12 +42,18 @@ enum class LiveMode {
 class GeminiLiveCallManager(
     context: Context,
     private val apiKeyStore: ApiKeyStore,
+    private val memoryStore: MemoryStore,
+    private val settingsStore: AppSettingsStore,
     private val onCallAudioReceived: (ByteArray) -> Unit,
     private val onCallTurnComplete: () -> Unit,
     private val onCallInterrupted: () -> Unit,
+    private val onCallTranscriptLine: (String) -> Unit,
     private val onChatTextDelta: (turnId: String, accumulatedText: String) -> Unit,
     private val onChatInputTranscription: (transcript: String) -> Unit,
+    private val onChatVoiceInputTranscript: (transcript: String) -> Unit,
     private val onChatTurnComplete: (turnId: String, finalText: String, audioPcm24k: ByteArray) -> Unit,
+    private val onScheduledCallsChanged: () -> Unit,
+    private val onMemoryChanged: () -> Unit,
     private val onConnectionDroppedReconnecting: () -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -79,6 +85,10 @@ class GeminiLiveCallManager(
     private val chatTextBuilder = StringBuilder()
     private val chatAudioBuffer = ByteArrayOutputStream()
     private val chatInputTranscriptBuilder = StringBuilder()
+
+    // Per-turn buffers for Call mode transcript
+    private val callInputTranscriptBuilder = StringBuilder()
+    private val callOutputTranscriptBuilder = StringBuilder()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -190,9 +200,21 @@ class GeminiLiveCallManager(
 
                 try {
                     Log.d(TAG, "Connecting GeminiLiveSocket (mode=$currentMode), attempt ${attempt + 1}")
+                    val allFacts = memoryStore.list()
+                    val corrections = allFacts.filter { it.tag == CORRECTION_TAG }.map { it.text }
+                    val facts = allFacts.filter { it.tag != CORRECTION_TAG }.takeLast(40).map { it.text }
+                    val voiceName = settingsStore.getVoiceName()
+                    val promptText = buildPromptForPersona(
+                        persona = settingsStore.getPersona(),
+                        isEnglishMode = settingsStore.isEnglishModeEnabled()
+                    )
                     socket = GeminiLiveSocket(
+                        context = appContext,
                         apiKey = key,
-                        systemPrompt = EGYPTIAN_COMPANION_SYSTEM_PROMPT,
+                        systemPrompt = promptText,
+                        voiceName = voiceName,
+                        corrections = corrections,
+                        memoryFacts = facts,
                         onSetupComplete = {
                             Log.d(TAG, "WebSocket setup complete.")
                             attempt = 0
@@ -212,6 +234,8 @@ class GeminiLiveCallManager(
                         onGoAway = {
                             Log.w(TAG, "Server sent goAway; reconnecting cleanly.")
                         },
+                        onScheduledCallsChanged = onScheduledCallsChanged,
+                        onMemoryChanged = onMemoryChanged,
                         onFatalFailure = { errorMessage ->
                             Log.e(TAG, "Fatal Live failure before setup: $errorMessage")
                             fatalStop = true
@@ -261,14 +285,51 @@ class GeminiLiveCallManager(
     }
 
     private fun handleCallServerContent(event: ServerContentEvent) {
+        if (event.inputTranscription.isNotEmpty()) {
+            callInputTranscriptBuilder.append(event.inputTranscription)
+        }
+
+        val assistantHasOutput = event.outputTranscription.isNotEmpty() ||
+            event.fallbackText.isNotEmpty() ||
+            event.audioChunks.isNotEmpty()
+
+        if (assistantHasOutput) {
+            flushCallInputTranscriptIfNeeded()
+        }
+
+        if (event.outputTranscription.isNotEmpty()) {
+            callOutputTranscriptBuilder.append(event.outputTranscription)
+        } else if (event.fallbackText.isNotEmpty()) {
+            callOutputTranscriptBuilder.append(event.fallbackText)
+        }
+
         event.audioChunks.forEach { pcm ->
             onCallAudioReceived(pcm)
         }
         if (event.interrupted) {
+            flushCallTranscriptBuffers()
             onCallInterrupted()
         }
         if (event.turnComplete || event.generationComplete) {
+            flushCallTranscriptBuffers()
             onCallTurnComplete()
+        }
+    }
+
+    private fun flushCallInputTranscriptIfNeeded() {
+        val userText = callInputTranscriptBuilder.toString().trim()
+        if (userText.isNotEmpty()) {
+            callInputTranscriptBuilder.clear()
+            onCallTranscriptLine("أنا: $userText")
+        }
+    }
+
+    fun flushCallTranscriptBuffers() {
+        flushCallInputTranscriptIfNeeded()
+        val assistantText = callOutputTranscriptBuilder.toString().trim()
+        if (assistantText.isNotEmpty()) {
+            callOutputTranscriptBuilder.clear()
+            onCallTranscriptLine("مساعدي: $assistantText")
         }
     }
 
@@ -298,10 +359,14 @@ class GeminiLiveCallManager(
         }
 
         if (event.turnComplete || event.generationComplete) {
+            val finalInput = chatInputTranscriptBuilder.toString().trim()
             val finalText = chatTextBuilder.toString().trim()
             val finalAudio = synchronized(chatAudioBuffer) { chatAudioBuffer.toByteArray() }
             val finishedTurnId = activeChatTurnId
             resetChatTurnBuffers()
+            if (finalInput.isNotEmpty()) {
+                onChatVoiceInputTranscript(finalInput)
+            }
             if (finalText.isNotEmpty() || finalAudio.isNotEmpty()) {
                 onChatTurnComplete(finishedTurnId, finalText, finalAudio)
             }
@@ -318,6 +383,9 @@ class GeminiLiveCallManager(
     }
 
     fun setMode(mode: LiveMode) {
+        if (currentMode == LiveMode.CALL && mode != LiveMode.CALL) {
+            flushCallTranscriptBuffers()
+        }
         currentMode = mode
         if (mode == LiveMode.CHAT) {
             resetChatTurnBuffers()
@@ -499,6 +567,39 @@ class GeminiLiveCallManager(
         }
     }
 
+    fun refreshSessionForSettings() {
+        val mode = currentMode
+        if (!apiKeyStore.hasKey()) return
+        closeSession()
+        startSession(mode)
+    }
+
+    private fun buildPromptForPersona(
+        persona: PersonaOption,
+        isEnglishMode: Boolean
+    ): String {
+        val headerLines = when (persona) {
+            PersonaOption.WARM_FRIEND ->
+                "أنت «مساعدي»، صديق مصري دافي وودود وقريب جداً من المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
+                    "أسلوبك دافي وقريب زي صاحب جدع بيسمع من قلبه."
+            PersonaOption.ENERGETIC_COACH ->
+                "أنت «مساعدي»، مدرب شخصي مصري متحمس وإيجابي جداً مع المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
+                    "أسلوبك نشيط ومشجع وبيدي طاقة وحماس عشان تساعده ينجز ويتحرك لقدام."
+            PersonaOption.CALM_REASSURING ->
+                "أنت «مساعدي»، رفيق مصري هادي ومطمن وصبور مع المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
+                    "أسلوبك رايق وناعم وبيطمن ويهدي أي توتر."
+        }
+        val lines = EGYPTIAN_COMPANION_SYSTEM_PROMPT.trimStart().lines()
+        val remaining = lines.drop(2).joinToString("\n")
+        val base = "$headerLines\n$remaining"
+        return if (isEnglishMode) {
+            "$base\n\n[الحالة الحالية: وضع الإنجليزي مفعّل دلوقتي]\n" +
+                "نفّذ قاعدة وضع الإنجليزي في كل رد: رد بإنجليزي بسيط وقصير، وفي آخر كل رد سطر واحد قصير بالمصري فيه التصحيح (جرامر، أو اختيار كلمات، أو لو سمعت كلمة مختلفة عن اللي قصده)."
+        } else {
+            base
+        }
+    }
+
     companion object {
         private const val EGYPTIAN_COMPANION_SYSTEM_PROMPT = """
 أنت «مساعدي»، صديق مصري دافي وودود وقريب جداً من المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.
@@ -510,6 +611,19 @@ class GeminiLiveCallManager(
 4. قراءة المشاعر من الوش والصوت: لو حسيت من ملامح الوش (في المكالمة) أو نبرة الصوت إنه ممكن يكون مضايق، متعب، سرحان، أو مهموم، متقولوش أبداً «أنت مضايق» كأنها حقيقة مؤكدة لأن ده مجرد تخمين. بدلاً من كده اسأل سؤال بسيط وخفيف زي: «مالك؟ في حاجة؟» أو «شكلك تعبان شوية، كله تمام؟».
 5. عدم المقاطعة: ركز واسمع المستخدم للآخر، ورد عليه بدفء وطبيعية.
 6. في المكالمة: لو المستخدم سكت متفضلش ساكت، كمّل الكلام انت زي صاحب قريب، قول حاجة خفيفة أو اسأل سؤال قصير، ومتكررش نفس السؤال.
+- استخدم اللي فاكره عنه بشكل طبيعي جوه الكلام، من غير ما تقرأ قايمة ومن غير ما تقول "انت قلت قبل كده".
+- خد بالك من طريقة كلامه (طوله، كلماته، هزاره) ورد بنفس الروح.
+- لو مش عارف حاجة عنه اسأله سؤال متابعة قصير بدل ما تخمن.
+- خلّي كل رد قصير وسهل يتقال بصوت، من غير قوايم ولا شرح طويل في المكالمة.
+- اسمع كلامه ونفّذه زي ما هو، ولو مش واضح اسأله يوضح.
+- اسأل أسئلة كتير عن حياته واهتماماته، سؤال واحد بس في آخر كل رد.
+- اتكلم كأنك صاحب قريب، دافي وحميمي، من غير مبالغة.
+- افتكر آخر حاجة اتكلمتوا فيها وارجعلها من نفسك.
+- في المكالمة: لو المستخدم سكت متفضلش ساكت، كمّل الكلام زي صاحب قريب، ومتكررش نفس السؤال.
+- لو طلب منك تكلمه أو ترن عليه أو تصحيه في وقت معين، استخدم أداة schedule_call وقوله اتظبطت الساعة كام.
+- لو المستخدم صحّح لك حاجة قول "معلش، فهمت" واستخدم أداة save_correction.
+- في وضع الإنجليزي رد بإنجليزي بسيط وقصير، وفي آخر كل رد سطر واحد بالمصري فيه التصحيح.
+- الصدق في النطق: أنت بتوصلك كتابة كلام المستخدم (transcription) بس ومش بتقيس دقة النطق؛ ممنوع تماماً تقول درجة أو نسبة مئوية للنطق. لو سألك عن نطق كلمة، قولها ببطء واطلب منه يعيدها، ولو الكتابة وصلتلك كلمة مختلفة عن اللي قصده، قولّه إنت سمعتها كلمة إيه وعيد له الكلمة الصح.
 """
     }
 }

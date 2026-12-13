@@ -48,8 +48,10 @@ import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -119,6 +121,8 @@ fun ChatScreen(
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
     onOpenSetup: () -> Unit,
+    onImportantNotificationsClick: () -> Unit,
+    onToggleEnglishMode: () -> Unit,
     onCallClick: () -> Unit,
     onInputTextChanged: (String) -> Unit,
     onSendTextClick: () -> Unit,
@@ -162,7 +166,10 @@ fun ChatScreen(
                 uiState.playingVoiceNoteId.startsWith("voice_"),
             isListening = uiState.isRecordingVoiceNote,
             isReconnecting = uiState.connectionStatus == ConnectionStatus.RECONNECTING,
+            isEnglishMode = uiState.isEnglishMode,
             onOpenSetup = onOpenSetup,
+            onImportantNotificationsClick = onImportantNotificationsClick,
+            onToggleEnglishMode = onToggleEnglishMode,
             onCallClick = onCallClick
         )
 
@@ -274,27 +281,33 @@ private fun ChatHeaderBar(
     isAssistantSpeaking: Boolean,
     isListening: Boolean,
     isReconnecting: Boolean,
+    isEnglishMode: Boolean,
     onOpenSetup: () -> Unit,
+    onImportantNotificationsClick: () -> Unit,
+    onToggleEnglishMode: () -> Unit,
     onCallClick: () -> Unit
 ) {
     val callCd = stringResource(R.string.cd_call_button)
+    val importantCd = stringResource(R.string.cd_important_button)
+    val englishCd = stringResource(R.string.cd_english_mode_button)
 
     Surface(
         color = ChatHeaderBg,
         tonalElevation = 4.dp
     ) {
         Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
-            // Explicit physical LTR row: avatar + name on left, phone icon on right
+            // Explicit physical LTR row: avatar + name on left, actions + phone icon on right
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f).padding(end = 6.dp)
                     ) {
                         CartoonFaceAvatar(
                             size = 44.dp,
@@ -302,7 +315,7 @@ private fun ChatHeaderBar(
                             assistantVoiceLevel = if (isAssistantSpeaking) 0.55f else 0f,
                             contentDescriptionText = stringResource(R.string.cd_cartoon_face)
                         )
-                        Spacer(modifier = Modifier.width(12.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                             Column(
                                 modifier = Modifier
@@ -316,11 +329,13 @@ private fun ChatHeaderBar(
                                 Text(
                                     text = stringResource(R.string.call_assistant_name),
                                     style = MaterialTheme.typography.titleLarge,
-                                    color = TextPrimary
+                                    color = TextPrimary,
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = subtitle,
                                     style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                                    maxLines = 1,
                                     color = when {
                                         isListening -> CalmMint
                                         isReconnecting -> WarmAmber
@@ -331,20 +346,85 @@ private fun ChatHeaderBar(
                         }
                     }
 
-                    IconButton(
-                        onClick = onCallClick,
-                        modifier = Modifier
-                            .testTag("call_button")
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(ObsidianSurfaceHigh)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Call,
-                            contentDescription = callCd,
-                            tint = CalmMint,
-                            modifier = Modifier.size(22.dp)
-                        )
+                        Surface(
+                            onClick = onToggleEnglishMode,
+                            color = if (isEnglishMode) CalmMint.copy(alpha = 0.16f) else ObsidianSurfaceHigh,
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier
+                                .testTag("english_mode_button")
+                                .semantics { contentDescription = englishCd }
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isEnglishMode) CalmMint else ObsidianOutline,
+                                    shape = RoundedCornerShape(20.dp)
+                                )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Translate,
+                                    contentDescription = null,
+                                    tint = if (isEnglishMode) CalmMint else TextSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(R.string.english_mode_button),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isEnglishMode) CalmMint else TextPrimary
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onImportantNotificationsClick,
+                            color = ObsidianSurfaceHigh,
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier
+                                .testTag("important_notifications_button")
+                                .semantics { contentDescription = importantCd }
+                                .border(1.dp, ObsidianOutline, RoundedCornerShape(20.dp))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.NotificationsActive,
+                                    contentDescription = null,
+                                    tint = WarmAmber,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(R.string.chat_important_button),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onCallClick,
+                            modifier = Modifier
+                                .testTag("call_button")
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(ObsidianSurfaceHigh)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Call,
+                                contentDescription = callCd,
+                                tint = CalmMint,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -790,7 +870,7 @@ private fun ChatBottomInputBar(
                                             .focusRequester(focusRequester),
                                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                                             color = TextPrimary,
-                                            textDirection = TextDirection.Rtl
+                                            textDirection = TextDirection.ContentOrRtl
                                         ),
                                         cursorBrush = SolidColor(CalmMint),
                                         maxLines = 4,
