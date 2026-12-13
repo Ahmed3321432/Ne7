@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">مساعدي</string>
+    <string name="call_assistant_name">مساعدي</string>
+    <string name="chat_status_online">متصل</string>
+    <string name="chat_status_listening">سمعتك...</string>
+    <string name="chat_status_thinking">بيجهز الرد...</string>
+    <string name="chat_status_reconnecting">ثانية واحدة...</string>
+    <string name="chat_input_placeholder">اكتب رسالة...</string>
+    <string name="chat_empty_hint">اكتب رسالة أو اضغط مطولاً على المايك عشان تبعت رسالة صوتية، أو اضغط على التليفون للمكالمة.</string>
+    <string name="chat_mic_holding">سمعتك...</string>
+    <string name="call_hangup">اقفل</string>
+    <string name="call_mute">كتم</string>
+    <string name="call_unmute">تشغيل المايك</string>
+    <string name="call_connecting">جاري الاتصال…</string>
+    <string name="call_reconnecting">ثانية واحدة…</string>
+    <string name="call_listening">سمعتك...</string>
+    <string name="call_muted">المايك مكتوم</string>
+    <string name="call_speaking">بيتكلم…</string>
+    <string name="call_camera_unavailable_notice">الكاميرا مش متاحة دلوقتي، بنكمل بالصوت بس</string>
+    <string name="call_mic_permission_needed">محتاجين إذن المايك عشان نسمعك</string>
+    <string name="cd_call_button">ابدأ مكالمة صوتية</string>
+    <string name="cd_keyboard_button">اكتب رسالة</string>
+    <string name="cd_send_button">ابعت الرسالة</string>
+    <string name="cd_mic_hold_button">اضغط مطولاً لتسجيل رسالة صوتية</string>
+    <string name="cd_play_voice_note">تشغيل الرسالة الصوتية</string>
+    <string name="cd_pause_voice_note">إيقاف الرسالة الصوتية</string>
+    <string name="cd_mute_button">كتم أو تشغيل المايك</string>
+    <string name="cd_hangup_button">إنهاء المكالمة</string>
+    <string name="cd_cartoon_face">وش مساعدك الشخصي</string>
+</resources>
