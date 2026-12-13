@@ -27,13 +27,17 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -56,6 +60,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,6 +81,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -135,8 +141,9 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
 
-    LaunchedEffect(uiState.messages.size) {
+    LaunchedEffect(uiState.messages.size, imeBottomPx > 0) {
         if (uiState.messages.isNotEmpty()) {
             listState.animateScrollToItem(uiState.messages.lastIndex)
         }
@@ -152,32 +159,51 @@ fun ChatScreen(
         else -> stringResource(R.string.call_connecting)
     }
 
-    Column(
+    Scaffold(
         modifier = modifier
             .fillMaxSize()
-            .background(ChatWallpaperBg)
-            .imePadding()
-    ) {
-        // 1. Top WhatsApp-style Header:
-        // Round cartoon-face avatar + "مساعدي" on the left, phone icon on the right
-        ChatHeaderBar(
-            subtitle = headerSubtitle,
-            isAssistantSpeaking = uiState.playingVoiceNoteId != null &&
-                uiState.playingVoiceNoteId.startsWith("voice_"),
-            isListening = uiState.isRecordingVoiceNote,
-            isReconnecting = uiState.connectionStatus == ConnectionStatus.RECONNECTING,
-            isEnglishMode = uiState.isEnglishMode,
-            onOpenSetup = onOpenSetup,
-            onImportantNotificationsClick = onImportantNotificationsClick,
-            onToggleEnglishMode = onToggleEnglishMode,
-            onCallClick = onCallClick
-        )
-
-        // 2. Scrollable Message Thread
+            .navigationBarsPadding()
+            .imePadding(),
+        containerColor = ChatWallpaperBg,
+        contentWindowInsets = WindowInsets(0),
+        topBar = {
+            ChatHeaderBar(
+                assistantName = uiState.assistantName,
+                subtitle = headerSubtitle,
+                isAssistantSpeaking = uiState.playingVoiceNoteId != null &&
+                    uiState.playingVoiceNoteId.startsWith("voice_"),
+                isListening = uiState.isRecordingVoiceNote,
+                isReconnecting = uiState.connectionStatus == ConnectionStatus.RECONNECTING,
+                isEnglishMode = uiState.isEnglishMode,
+                onOpenSetup = onOpenSetup,
+                onImportantNotificationsClick = onImportantNotificationsClick,
+                onToggleEnglishMode = onToggleEnglishMode,
+                onCallClick = onCallClick
+            )
+        },
+        bottomBar = {
+            ChatBottomInputBar(
+                inputText = uiState.inputText,
+                isRecording = uiState.isRecordingVoiceNote,
+                hasMicPermission = hasMicPermission,
+                focusRequester = focusRequester,
+                onRequestMicPermission = onRequestMicPermission,
+                onKeyboardClick = {
+                    focusRequester.requestFocus()
+                    keyboardController?.show()
+                },
+                onInputTextChanged = onInputTextChanged,
+                onSendClick = onSendTextClick,
+                onStartVoiceRecording = onStartVoiceRecording,
+                onStopAndSendVoiceRecording = onStopAndSendVoiceRecording,
+                onCancelVoiceRecording = onCancelVoiceRecording
+            )
+        }
+    ) { innerPadding ->
         Box(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
+                .fillMaxSize()
+                .padding(innerPadding)
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
@@ -216,7 +242,6 @@ fun ChatScreen(
                 }
             }
 
-            // Optional permission notice
             androidx.compose.animation.AnimatedVisibility(
                 visible = !uiState.chatNoticeMessage.isNullOrBlank(),
                 enter = fadeIn(),
@@ -240,7 +265,6 @@ fun ChatScreen(
                 }
             }
 
-            // Small "سمعتك..." indicator while mic is active
             androidx.compose.animation.AnimatedVisibility(
                 visible = uiState.isRecordingVoiceNote,
                 enter = fadeIn(),
@@ -252,31 +276,13 @@ fun ChatScreen(
                 ListeningIndicatorPill(durationMs = uiState.recordingDurationMs)
             }
         }
-
-        // 3. Fixed Bottom Input Bar:
-        // Keyboard icon on left, text field in middle, mic button on right
-        ChatBottomInputBar(
-            inputText = uiState.inputText,
-            isRecording = uiState.isRecordingVoiceNote,
-            hasMicPermission = hasMicPermission,
-            focusRequester = focusRequester,
-            onRequestMicPermission = onRequestMicPermission,
-            onKeyboardClick = {
-                focusRequester.requestFocus()
-                keyboardController?.show()
-            },
-            onInputTextChanged = onInputTextChanged,
-            onSendClick = onSendTextClick,
-            onStartVoiceRecording = onStartVoiceRecording,
-            onStopAndSendVoiceRecording = onStopAndSendVoiceRecording,
-            onCancelVoiceRecording = onCancelVoiceRecording
-        )
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatHeaderBar(
+    assistantName: String,
     subtitle: String,
     isAssistantSpeaking: Boolean,
     isListening: Boolean,
@@ -327,7 +333,7 @@ private fun ChatHeaderBar(
                                     .padding(vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = stringResource(R.string.call_assistant_name),
+                                    text = assistantName,
                                     style = MaterialTheme.typography.titleLarge,
                                     color = TextPrimary,
                                     maxLines = 1
@@ -784,7 +790,7 @@ private fun ChatBottomInputBar(
         color = ChatInputBarBg,
         tonalElevation = 6.dp
     ) {
-        Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.5f), thickness = 1.dp)
 
             // Physical LTR row: Keyboard icon on left, Text field in middle, Mic button on right

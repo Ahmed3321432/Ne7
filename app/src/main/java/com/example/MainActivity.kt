@@ -40,7 +40,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.calls.IncomingCallNotificationHelper
+import com.example.listening.AlwaysListeningService
 import com.example.screen.ScreenCaptureService
+import com.example.screen.ScreenReaderService
 import com.example.ui.AppScreen
 import com.example.ui.CallViewModel
 import com.example.ui.screens.CallScreen
@@ -181,6 +183,22 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.RequestPermission()
+                    ) { _ -> }
+
+                    LaunchedEffect(uiState.pendingContactsPermissionRequest) {
+                        if (uiState.pendingContactsPermissionRequest > 0) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.READ_CONTACTS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                            }
+                        }
+                    }
+
                     val micOnlyPermissionLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.RequestPermission()
                     ) { granted ->
@@ -193,6 +211,9 @@ class MainActivity : ComponentActivity() {
                             callViewModel.onMicPermissionDenied(micDeniedMessage)
                         } else {
                             callViewModel.clearChatNotice()
+                            if (uiState.isAlwaysListeningEnabled) {
+                                AlwaysListeningService.start(context)
+                            }
                         }
                     }
 
@@ -303,6 +324,8 @@ class MainActivity : ComponentActivity() {
                             AppScreen.SETUP -> {
                                 SetupScreen(
                                     initialKey = uiState.savedApiKey,
+                                    initialAssistantName = uiState.assistantName,
+                                    initialUserName = uiState.userName,
                                     canCancel = uiState.hasSavedKey,
                                     scheduledCalls = uiState.scheduledCalls,
                                     dailySummaryHour = uiState.dailySummaryHour,
@@ -310,8 +333,10 @@ class MainActivity : ComponentActivity() {
                                     selectedVoiceName = uiState.selectedVoiceName,
                                     selectedPersona = uiState.selectedPersona,
                                     isNotificationAccessEnabled = uiState.isNotificationAccessEnabled,
+                                    isScreenReaderEnabled = uiState.isScreenReaderEnabled,
                                     isFloatingBubbleEnabled = uiState.isFloatingBubbleEnabled,
-                                    onSaveKey = callViewModel::saveApiKey,
+                                    isAlwaysListeningEnabled = uiState.isAlwaysListeningEnabled,
+                                    onSaveSetup = callViewModel::saveSetup,
                                     onOpenMemory = callViewModel::openMemoryScreen,
                                     onCancelScheduledCall = callViewModel::cancelScheduledCall,
                                     onUpdateDailySummaryTime = callViewModel::updateDailySummaryTime,
@@ -321,6 +346,13 @@ class MainActivity : ComponentActivity() {
                                         try {
                                             context.startActivity(
                                                 Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                            )
+                                        } catch (_: Exception) {}
+                                    },
+                                    onOpenScreenReaderSettings = {
+                                        try {
+                                            context.startActivity(
+                                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                                             )
                                         } catch (_: Exception) {}
                                     },
@@ -334,6 +366,22 @@ class MainActivity : ComponentActivity() {
                                                 )
                                                 context.startActivity(overlayIntent)
                                             } catch (_: Exception) {}
+                                        }
+                                    },
+                                    onToggleAlwaysListening = { enabled ->
+                                        val micGranted = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        hasMicPermission = micGranted
+                                        val started = callViewModel.setAlwaysListeningEnabled(
+                                            enabled = enabled,
+                                            hasMicPermission = micGranted
+                                        )
+                                        if (enabled && !started) {
+                                            micOnlyPermissionLauncher.launch(
+                                                Manifest.permission.RECORD_AUDIO
+                                            )
                                         }
                                     },
                                     onCancel = callViewModel::cancelSetup
@@ -396,7 +444,11 @@ class MainActivity : ComponentActivity() {
                                     onSwitchCamera = callViewModel::switchCamera,
                                     onToggleScreenShare = {
                                         if (uiState.isScreenSharing) {
-                                            ScreenCaptureService.stop(context)
+                                            callViewModel.stopScreenShare()
+                                        } else if (ScreenReaderService.instance != null &&
+                                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                                        ) {
+                                            callViewModel.startAccessibilityScreenShare()
                                         } else {
                                             val mpManager = context.getSystemService(
                                                 Context.MEDIA_PROJECTION_SERVICE

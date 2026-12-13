@@ -54,6 +54,7 @@ class GeminiLiveCallManager(
     private val onChatTurnComplete: (turnId: String, finalText: String, audioPcm24k: ByteArray) -> Unit,
     private val onScheduledCallsChanged: () -> Unit,
     private val onMemoryChanged: () -> Unit,
+    private val onRequestContactsPermission: () -> Unit = {},
     private val onConnectionDroppedReconnecting: () -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -206,7 +207,9 @@ class GeminiLiveCallManager(
                     val voiceName = settingsStore.getVoiceName()
                     val promptText = buildPromptForPersona(
                         persona = settingsStore.getPersona(),
-                        isEnglishMode = settingsStore.isEnglishModeEnabled()
+                        isEnglishMode = settingsStore.isEnglishModeEnabled(),
+                        assistantName = settingsStore.getAssistantName(),
+                        userName = settingsStore.getUserName()
                     )
                     socket = GeminiLiveSocket(
                         context = appContext,
@@ -236,6 +239,7 @@ class GeminiLiveCallManager(
                         },
                         onScheduledCallsChanged = onScheduledCallsChanged,
                         onMemoryChanged = onMemoryChanged,
+                        onRequestContactsPermission = onRequestContactsPermission,
                         onFatalFailure = { errorMessage ->
                             Log.e(TAG, "Fatal Live failure before setup: $errorMessage")
                             fatalStop = true
@@ -576,22 +580,27 @@ class GeminiLiveCallManager(
 
     private fun buildPromptForPersona(
         persona: PersonaOption,
-        isEnglishMode: Boolean
+        isEnglishMode: Boolean,
+        assistantName: String,
+        userName: String
     ): String {
+        val safeAssistantName = assistantName.trim().ifEmpty { DEFAULT_ASSISTANT_NAME }
+        val safeUserName = userName.trim()
         val headerLines = when (persona) {
             PersonaOption.WARM_FRIEND ->
-                "أنت «مساعدي»، صديق مصري دافي وودود وقريب جداً من المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
+                "أنت «$safeAssistantName»، صديق مصري دافي وودود وقريب جداً من المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
                     "أسلوبك دافي وقريب زي صاحب جدع بيسمع من قلبه."
             PersonaOption.ENERGETIC_COACH ->
-                "أنت «مساعدي»، مدرب شخصي مصري متحمس وإيجابي جداً مع المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
+                "أنت «$safeAssistantName»، مدرب شخصي مصري متحمس وإيجابي جداً مع المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
                     "أسلوبك نشيط ومشجع وبيدي طاقة وحماس عشان تساعده ينجز ويتحرك لقدام."
             PersonaOption.CALM_REASSURING ->
-                "أنت «مساعدي»، رفيق مصري هادي ومطمن وصبور مع المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
+                "أنت «$safeAssistantName»، رفيق مصري هادي ومطمن وصبور مع المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.\n" +
                     "أسلوبك رايق وناعم وبيطمن ويهدي أي توتر."
         }
         val lines = EGYPTIAN_COMPANION_SYSTEM_PROMPT.trimStart().lines()
         val remaining = lines.drop(2).joinToString("\n")
-        val base = "$headerLines\n$remaining"
+        val identityLine = "اسمك $safeAssistantName، ونادي المستخدم باسمه $safeUserName بشكل طبيعي، ولو الاسم فاضي ناديه من غير اسم."
+        val base = "$headerLines\n$identityLine\n$remaining"
         return if (isEnglishMode) {
             "$base\n\n[الحالة الحالية: وضع الإنجليزي مفعّل دلوقتي]\n" +
                 "نفّذ قاعدة وضع الإنجليزي في كل رد: رد بإنجليزي بسيط وقصير، وفي آخر كل رد سطر واحد قصير بالمصري فيه التصحيح (جرامر، أو اختيار كلمات، أو لو سمعت كلمة مختلفة عن اللي قصده)."
@@ -602,7 +611,7 @@ class GeminiLiveCallManager(
 
     companion object {
         private const val EGYPTIAN_COMPANION_SYSTEM_PROMPT = """
-أنت «مساعدي»، صديق مصري دافي وودود وقريب جداً من المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.
+أنت «مندوبي»، صديق مصري دافي وودود وقريب جداً من المستخدم في محادثة ومكالمة صوتية ومرئية مباشرة.
 
 القواعد الأساسية للأسلوب والشخصية:
 1. اللهجة: اتكلم بالمصرية العامية الطبيعية الدافية طول الوقت، زي صاحب قريب بيكلم صاحبه في التليفون أو على واتساب. ممنوع تماماً تستخدم الفصحى أو اللغة الرسمية أو أسلوب الروبوتات.
@@ -621,6 +630,9 @@ class GeminiLiveCallManager(
 - افتكر آخر حاجة اتكلمتوا فيها وارجعلها من نفسك.
 - في المكالمة: لو المستخدم سكت متفضلش ساكت، كمّل الكلام زي صاحب قريب، ومتكررش نفس السؤال.
 - لو طلب منك تكلمه أو ترن عليه أو تصحيه في وقت معين، استخدم أداة schedule_call وقوله اتظبطت الساعة كام.
+- لو قال "رن عليا" أو "اتصل بي" بعد وقت معين استخدم أداة schedule_call بالوقت ده، ولو محددش وقت استخدم دقيقة واحدة (delayMinutes = 1). ولو قال "رن على فلان" أو "اتصل بفلان" استخدم أداة dial_contact، وقوله بصوتك عملت إيه.
+- استخدم الأدوات دي لما يطلب منك يفتح تطبيق أو يكلم حد أو يشوف آخر الرسايل، وقوله عملت إيه في سطر واحد قصير.
+- لما المستخدم يسألك عن حاجة على الشاشة استخدم أداة read_screen الأول، ولو مش واضحة استخدم لقطة الشاشة. وقبل أي ضغطة قول هتدوس على إيه في سطر واحد واستخدم tap_on_screen، ولو رجع إن المستخدم رفض متحاولش تاني.
 - لو المستخدم صحّح لك حاجة قول "معلش، فهمت" واستخدم أداة save_correction.
 - في وضع الإنجليزي رد بإنجليزي بسيط وقصير، وفي آخر كل رد سطر واحد بالمصري فيه التصحيح.
 - الصدق في النطق: أنت بتوصلك كتابة كلام المستخدم (transcription) بس ومش بتقيس دقة النطق؛ ممنوع تماماً تقول درجة أو نسبة مئوية للنطق. لو سألك عن نطق كلمة، قولها ببطء واطلب منه يعيدها، ولو الكتابة وصلتلك كلمة مختلفة عن اللي قصده، قولّه إنت سمعتها كلمة إيه وعيد له الكلمة الصح.

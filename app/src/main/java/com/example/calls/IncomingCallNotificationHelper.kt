@@ -22,8 +22,7 @@ object IncomingCallNotificationHelper {
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val existing = manager.getNotificationChannel(CHANNEL_ID)
-        if (existing != null) return
+        val channelName = com.example.live.AppSettingsStore(context).getAssistantName()
 
         val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         val audioAttributes = AudioAttributes.Builder()
@@ -33,7 +32,7 @@ object IncomingCallNotificationHelper {
 
         val channel = NotificationChannel(
             CHANNEL_ID,
-            context.getString(R.string.incoming_call_channel_name),
+            channelName,
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
             setSound(ringtoneUri, audioAttributes)
@@ -46,6 +45,7 @@ object IncomingCallNotificationHelper {
 
     fun showIncomingCallNotification(context: Context, callId: Int, reason: String) {
         ensureChannel(context)
+        val assistantName = com.example.live.AppSettingsStore(context).getAssistantName()
 
         val incomingIntent = IncomingCallActivity.createIntent(context, callId, reason)
         val activityPendingIntent = PendingIntent.getActivity(
@@ -82,11 +82,11 @@ object IncomingCallNotificationHelper {
         )
 
         val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        val contentText = reason.ifBlank { context.getString(R.string.scheduled_call_default_reason) }
+        val contentText = reason.ifBlank { "مكالمة من $assistantName" }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_face_notification)
-            .setContentTitle(context.getString(R.string.incoming_call_title))
+            .setContentTitle("$assistantName بيتصل بيك")
             .setContentText(contentText)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)

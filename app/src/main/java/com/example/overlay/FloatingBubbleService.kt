@@ -12,12 +12,14 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -25,28 +27,75 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.live.AppSettingsStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
 private const val CHANNEL_ID = "musaedi_floating_bubble"
 private const val NOTIFICATION_ID = 4402
 private const val LONG_PRESS_TIMEOUT_MS = 550L
 
+object TapConfirmationBridge {
+    @Volatile
+    private var pendingDecision: CompletableDeferred<Boolean>? = null
+
+    suspend fun requestConfirmation(context: Context, label: String): Boolean {
+        if (!Settings.canDrawOverlays(context)) return false
+        val deferred = CompletableDeferred<Boolean>()
+        pendingDecision?.complete(false)
+        pendingDecision = deferred
+
+        try {
+            val intent = Intent(context, FloatingBubbleService::class.java).apply {
+                action = FloatingBubbleService.ACTION_SHOW_TAP_CONFIRMATION
+                putExtra(FloatingBubbleService.EXTRA_TAP_LABEL, label)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        } catch (_: Exception) {
+            if (pendingDecision === deferred) {
+                pendingDecision = null
+            }
+            return false
+        }
+
+        val approved = withTimeoutOrNull(30_000L) {
+            deferred.await()
+        } ?: false
+
+        if (pendingDecision === deferred) {
+            pendingDecision = null
+        }
+        return approved
+    }
+
+    fun submitDecision(approved: Boolean) {
+        pendingDecision?.complete(approved)
+        pendingDecision = null
+    }
+}
+
 class FloatingBubbleService : Service() {
 
     private var windowManager: WindowManager? = null
     private var bubbleView: View? = null
+    private var confirmationView: View? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP || !Settings.canDrawOverlays(this)) {
+            TapConfirmationBridge.submitDecision(false)
             stopBubbleAndSelf()
             return START_NOT_STICKY
         }
@@ -62,10 +111,146 @@ class FloatingBubbleService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        if (bubbleView == null) {
+        val bubbleEnabled = AppSettingsStore(this).isFloatingBubbleEnabled()
+        if (bubbleEnabled && bubbleView == null) {
             showBubble()
+        } else if (!bubbleEnabled && bubbleView != null) {
+            removeBubble()
         }
-        return START_STICKY
+
+        if (intent?.action == ACTION_SHOW_TAP_CONFIRMATION) {
+            val label = intent.getStringExtra(EXTRA_TAP_LABEL).orEmpty().trim()
+            if (label.isNotEmpty()) {
+                showTapConfirmationOverlay(label)
+            } else {
+                TapConfirmationBridge.submitDecision(false)
+                if (!bubbleEnabled) {
+                    stopBubbleAndSelf()
+                }
+            }
+            return START_NOT_STICKY
+        }
+
+        return if (bubbleEnabled) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun showTapConfirmationOverlay(label: String) {
+        removeConfirmationView()
+        val wm = (windowManager ?: getSystemService(Context.WINDOW_SERVICE) as WindowManager).also {
+            windowManager = it
+        }
+
+        val density = resources.displayMetrics.density
+        val dp = { v: Int -> (v * density).toInt() }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 20 * density
+                setColor(Color.parseColor("#141824"))
+                setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#4BE3B8"))
+            }
+            elevation = 12 * density
+        }
+
+        val questionText = TextView(this).apply {
+            text = getString(R.string.tap_confirm_question, label)
+            setTextColor(Color.parseColor("#F5F7FA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(14))
+        }
+        card.addView(questionText)
+
+        val buttonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+
+        val yesBtn = Button(this).apply {
+            text = getString(R.string.tap_confirm_yes)
+            setTextColor(Color.parseColor("#0D111A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
+            minimumHeight = dp(48)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 14 * density
+                setColor(Color.parseColor("#4BE3B8"))
+            }
+            setOnClickListener {
+                removeConfirmationView()
+                TapConfirmationBridge.submitDecision(true)
+                if (!AppSettingsStore(this@FloatingBubbleService).isFloatingBubbleEnabled()) {
+                    stopBubbleAndSelf()
+                }
+            }
+        }
+
+        val noBtn = Button(this).apply {
+            text = getString(R.string.tap_confirm_no)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+            isAllCaps = false
+            minimumHeight = dp(48)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 14 * density
+                setColor(Color.parseColor("#E53935"))
+            }
+            setOnClickListener {
+                removeConfirmationView()
+                TapConfirmationBridge.submitDecision(false)
+                if (!AppSettingsStore(this@FloatingBubbleService).isFloatingBubbleEnabled()) {
+                    stopBubbleAndSelf()
+                }
+            }
+        }
+
+        val btnLpYes = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+            marginEnd = dp(8)
+        }
+        val btnLpNo = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+            marginStart = dp(8)
+        }
+        buttonsRow.addView(yesBtn, btnLpYes)
+        buttonsRow.addView(noBtn, btnLpNo)
+        card.addView(buttonsRow)
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val widthPx = (resources.displayMetrics.widthPixels * 0.86f).toInt().coerceAtMost(dp(360))
+        val params = WindowManager.LayoutParams(
+            widthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+        }
+
+        try {
+            wm.addView(card, params)
+            confirmationView = card
+        } catch (_: Exception) {
+            TapConfirmationBridge.submitDecision(false)
+            if (!AppSettingsStore(this).isFloatingBubbleEnabled()) {
+                stopBubbleAndSelf()
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -259,7 +444,16 @@ class FloatingBubbleService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun removeConfirmationView() {
+        val view = confirmationView ?: return
+        confirmationView = null
+        try {
+            windowManager?.removeView(view)
+        } catch (_: Exception) {}
+    }
+
     private fun stopBubbleAndSelf() {
+        removeConfirmationView()
         removeBubble()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -271,17 +465,23 @@ class FloatingBubbleService : Service() {
     }
 
     override fun onDestroy() {
+        TapConfirmationBridge.submitDecision(false)
+        removeConfirmationView()
         removeBubble()
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_STOP = "com.example.ACTION_STOP_FLOATING_BUBBLE"
+        const val ACTION_SHOW_TAP_CONFIRMATION = "com.example.ACTION_SHOW_TAP_CONFIRMATION"
+        const val EXTRA_TAP_LABEL = "extra_tap_label"
 
         fun start(context: Context) {
             if (!Settings.canDrawOverlays(context)) return
             val intent = Intent(context, FloatingBubbleService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {}
         }
 
         fun stop(context: Context) {

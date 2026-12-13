@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.os.Build
 import android.provider.Settings
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.AndroidViewModel
@@ -10,11 +11,15 @@ import com.example.R
 import com.example.audio.LiveAudioEngine
 import com.example.audio.OUTPUT_SAMPLE_RATE
 import com.example.calls.CallScheduler
+import com.example.calls.IncomingCallNotificationHelper
 import com.example.calls.ScheduledCall
 import com.example.camera.HiddenFrontCameraController
+import com.example.listening.AlwaysListeningCoordinator
+import com.example.listening.AlwaysListeningService
 import com.example.live.ApiKeyStore
 import com.example.live.AppSettingsStore
 import com.example.live.ConnectionStatus
+import com.example.live.DEFAULT_ASSISTANT_NAME
 import com.example.live.GeminiLiveCallManager
 import com.example.live.LiveMode
 import com.example.live.MemoryExtractor
@@ -25,6 +30,7 @@ import com.example.notifications.NotificationMemoryBuffer
 import com.example.overlay.FloatingBubbleService
 import com.example.screen.ScreenCaptureBridge
 import com.example.screen.ScreenCaptureService
+import com.example.screen.ScreenReaderService
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,9 +95,14 @@ data class CallUiState(
     val selectedVoiceName: String = "Puck",
     val selectedPersona: PersonaOption = PersonaOption.WARM_FRIEND,
     val isNotificationAccessEnabled: Boolean = false,
+    val isScreenReaderEnabled: Boolean = false,
     val isFloatingBubbleEnabled: Boolean = false,
+    val isAlwaysListeningEnabled: Boolean = false,
     val isDrivingMode: Boolean = false,
-    val isEnglishMode: Boolean = false
+    val isEnglishMode: Boolean = false,
+    val assistantName: String = DEFAULT_ASSISTANT_NAME,
+    val userName: String = "",
+    val pendingContactsPermissionRequest: Int = 0
 )
 
 class CallViewModel(application: Application) : AndroidViewModel(application) {
@@ -114,9 +125,13 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
             selectedVoiceName = settingsStore.getVoiceName(),
             selectedPersona = settingsStore.getPersona(),
             isNotificationAccessEnabled = NotificationMemoryBuffer.isAccessEnabled(application),
+            isScreenReaderEnabled = ScreenReaderService.isEnabled(application),
             isFloatingBubbleEnabled = settingsStore.isFloatingBubbleEnabled(),
+            isAlwaysListeningEnabled = settingsStore.isAlwaysListeningEnabled(),
             isDrivingMode = settingsStore.isDrivingModeEnabled(),
-            isEnglishMode = settingsStore.isEnglishModeEnabled()
+            isEnglishMode = settingsStore.isEnglishModeEnabled(),
+            assistantName = settingsStore.getAssistantName(),
+            userName = settingsStore.getUserName()
         )
     )
     val uiState: StateFlow<CallUiState> = _uiState.asStateFlow()
@@ -165,6 +180,11 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         onMemoryChanged = {
             _uiState.update { it.copy(memoryFacts = memoryStore.list()) }
         },
+        onRequestContactsPermission = {
+            _uiState.update {
+                it.copy(pendingContactsPermissionRequest = it.pendingContactsPermissionRequest + 1)
+            }
+        },
         onConnectionDroppedReconnecting = {
             audioEngine.speakLocalReconnectingPrompt()
         },
@@ -177,6 +197,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
     private var responseTimeoutJob: Job? = null
     private var nudgeWatchdogJob: Job? = null
     private var dailySummaryJob: Job? = null
+    private var accessibilityScreenJob: Job? = null
 
     private val transcriptLines = ArrayDeque<String>()
     private val todayTranscriptLines = ArrayDeque<String>()
@@ -211,7 +232,9 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             ScreenCaptureBridge.isSharing.collect { sharing ->
-                _uiState.update { it.copy(isScreenSharing = sharing) }
+                if (accessibilityScreenJob?.isActive != true) {
+                    _uiState.update { it.copy(isScreenSharing = sharing) }
+                }
             }
         }
         viewModelScope.launch {
@@ -273,6 +296,9 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         ensureDailySummaryScheduled()
         if (apiKeyStore.hasKey()) {
             liveManager.startSession(LiveMode.CHAT)
+            if (settingsStore.isAlwaysListeningEnabled()) {
+                AlwaysListeningService.start(application)
+            }
         }
     }
 
@@ -452,7 +478,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         val next = !_uiState.value.isDrivingMode
         settingsStore.setDrivingModeEnabled(next)
         if (next) {
-            ScreenCaptureService.stop(getApplication())
+            stopScreenShare()
             cameraController.stop()
             _uiState.update {
                 it.copy(
@@ -492,6 +518,35 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startAccessibilityScreenShare() {
+        val service = ScreenReaderService.instance ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        ScreenCaptureService.stop(getApplication())
+        accessibilityScreenJob?.cancel()
+        _uiState.update { it.copy(isScreenSharing = true) }
+        accessibilityScreenJob = viewModelScope.launch {
+            try {
+                while (isActive && _uiState.value.currentScreen == AppScreen.CALL) {
+                    val activeService = ScreenReaderService.instance ?: break
+                    val jpeg = activeService.takeScreenBitmap()
+                    if (jpeg != null && jpeg.isNotEmpty()) {
+                        liveManager.sendCameraFrame(jpeg)
+                    }
+                    delay(1000L)
+                }
+            } finally {
+                _uiState.update { it.copy(isScreenSharing = false) }
+            }
+        }
+    }
+
+    fun stopScreenShare() {
+        accessibilityScreenJob?.cancel()
+        accessibilityScreenJob = null
+        ScreenCaptureService.stop(getApplication())
+        _uiState.update { it.copy(isScreenSharing = false) }
+    }
+
     fun setFloatingBubbleEnabled(enabled: Boolean): Boolean {
         val app = getApplication<Application>()
         settingsStore.setFloatingBubbleEnabled(enabled)
@@ -508,18 +563,41 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAlwaysListeningEnabled(enabled: Boolean, hasMicPermission: Boolean): Boolean {
+        val app = getApplication<Application>()
+        settingsStore.setAlwaysListeningEnabled(enabled)
+        _uiState.update { it.copy(isAlwaysListeningEnabled = enabled) }
+        if (!enabled) {
+            AlwaysListeningService.stop(app)
+            return true
+        }
+        return if (hasMicPermission) {
+            AlwaysListeningService.start(app)
+            true
+        } else {
+            false
+        }
+    }
+
     fun refreshSystemStateOnResume() {
         val app = getApplication<Application>()
         val notifAccess = NotificationMemoryBuffer.isAccessEnabled(app)
+        val screenReaderEnabled = ScreenReaderService.isEnabled(app)
         val bubblePref = settingsStore.isFloatingBubbleEnabled()
+        val alwaysListeningPref = settingsStore.isAlwaysListeningEnabled()
         if (bubblePref && Settings.canDrawOverlays(app)) {
             FloatingBubbleService.start(app)
+        }
+        if (alwaysListeningPref && apiKeyStore.hasKey()) {
+            AlwaysListeningService.start(app)
         }
         _uiState.update {
             it.copy(
                 scheduledCalls = callScheduler.list(),
                 isNotificationAccessEnabled = notifAccess,
-                isFloatingBubbleEnabled = bubblePref
+                isScreenReaderEnabled = screenReaderEnabled,
+                isFloatingBubbleEnabled = bubblePref,
+                isAlwaysListeningEnabled = alwaysListeningPref
             )
         }
     }
@@ -596,7 +674,11 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
                 hasSavedKey = apiKeyStore.hasKey(),
                 scheduledCalls = callScheduler.list(),
                 isNotificationAccessEnabled = NotificationMemoryBuffer.isAccessEnabled(app),
-                isFloatingBubbleEnabled = settingsStore.isFloatingBubbleEnabled()
+                isScreenReaderEnabled = ScreenReaderService.isEnabled(app),
+                isFloatingBubbleEnabled = settingsStore.isFloatingBubbleEnabled(),
+                isAlwaysListeningEnabled = settingsStore.isAlwaysListeningEnabled(),
+                assistantName = settingsStore.getAssistantName(),
+                userName = settingsStore.getUserName()
             )
         }
     }
@@ -608,10 +690,17 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveApiKey(rawKey: String) {
+    fun saveSetup(rawKey: String, rawAssistantName: String, rawUserName: String) {
         val cleaned = rawKey.trim()
         if (cleaned.isEmpty()) return
+        val app = getApplication<Application>()
+
         apiKeyStore.saveKey(cleaned)
+        settingsStore.saveAssistantName(rawAssistantName)
+        settingsStore.saveUserName(rawUserName)
+        val alwaysListening = settingsStore.enableAlwaysListeningOnFirstKeySave()
+        IncomingCallNotificationHelper.ensureChannel(app)
+
         lastLiveError = null
         awaitingChatResponse = false
         responseTimeoutJob?.cancel()
@@ -623,12 +712,18 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
                 currentScreen = AppScreen.CHAT,
                 savedApiKey = cleaned,
                 hasSavedKey = true,
+                assistantName = settingsStore.getAssistantName(),
+                userName = settingsStore.getUserName(),
+                isAlwaysListeningEnabled = alwaysListening,
                 isAssistantReplying = false,
                 chatNoticeMessage = null
             )
         }
         ensureDailySummaryScheduled()
         liveManager.startSession(LiveMode.CHAT)
+        if (alwaysListening) {
+            AlwaysListeningService.start(app)
+        }
     }
 
     // --- Chat Actions ---
@@ -663,11 +758,18 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startRecordingVoiceNote(): Boolean {
         _uiState.update { it.copy(chatNoticeMessage = null) }
-        return audioEngine.startChatVoiceNoteRecording()
+        AlwaysListeningCoordinator.setForegroundMicBusy(true)
+        val started = audioEngine.startChatVoiceNoteRecording()
+        if (!started) {
+            AlwaysListeningCoordinator.setForegroundMicBusy(false)
+        }
+        return started
     }
 
     fun finishAndSendVoiceNote() {
-        val recorded = audioEngine.stopChatVoiceNoteRecording() ?: return
+        val recorded = audioEngine.stopChatVoiceNoteRecording()
+        AlwaysListeningCoordinator.setForegroundMicBusy(false)
+        if (recorded == null) return
         val userVoiceMsg = ChatMessage.VoiceNoteMessage(
             id = "user_voice_${UUID.randomUUID()}",
             isFromUser = true,
@@ -689,6 +791,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelRecordingVoiceNote() {
         audioEngine.cancelVoiceNoteRecording()
+        AlwaysListeningCoordinator.setForegroundMicBusy(false)
     }
 
     fun toggleVoiceNotePlayback(message: ChatMessage.VoiceNoteMessage) {
@@ -861,6 +964,7 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (_uiState.value.currentScreen == AppScreen.CALL) return
 
+        AlwaysListeningCoordinator.setForegroundMicBusy(true)
         audioEngine.stopVoiceNotePlayback()
         audioEngine.cancelVoiceNoteRecording()
 
@@ -1007,8 +1111,9 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         dailySummaryJob = null
         nudgeStreak = 0
         cameraController.stop()
-        ScreenCaptureService.stop(getApplication())
+        stopScreenShare()
         audioEngine.stop()
+        AlwaysListeningCoordinator.setForegroundMicBusy(false)
         liveManager.flushCallTranscriptBuffers()
         liveManager.setMode(LiveMode.CHAT)
         extractAndSaveMemories()
@@ -1084,6 +1189,8 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         responseTimeoutJob?.cancel()
         nudgeWatchdogJob?.cancel()
         dailySummaryJob?.cancel()
+        accessibilityScreenJob?.cancel()
+        AlwaysListeningCoordinator.setForegroundMicBusy(false)
         ScreenCaptureBridge.frameListener = null
         ScreenCaptureService.stop(getApplication())
         cameraController.stop()

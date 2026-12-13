@@ -11,6 +11,11 @@ private const val KEY_PERSONA_ID = "persona_id"
 private const val KEY_FLOATING_BUBBLE_ENABLED = "floating_bubble_enabled"
 private const val KEY_DRIVING_MODE_ENABLED = "driving_mode_enabled"
 private const val KEY_ENGLISH_MODE_ENABLED = "english_mode_enabled"
+private const val KEY_ASSISTANT_NAME = "assistant_name"
+private const val KEY_USER_NAME = "user_name"
+private const val KEY_ALWAYS_LISTENING_ENABLED = "always_listening_enabled"
+private const val KEY_ALWAYS_LISTENING_INITIALIZED = "always_listening_initialized"
+const val DEFAULT_ASSISTANT_NAME = "مندوبي"
 
 data class LiveVoiceOption(
     val name: String,
@@ -105,5 +110,43 @@ class AppSettingsStore(context: Context) {
 
     fun setEnglishModeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_ENGLISH_MODE_ENABLED, enabled).apply()
+    }
+
+    fun getAssistantName(): String {
+        val saved = prefs.getString(KEY_ASSISTANT_NAME, DEFAULT_ASSISTANT_NAME).orEmpty().trim()
+        return saved.ifEmpty { DEFAULT_ASSISTANT_NAME }
+    }
+
+    fun saveAssistantName(name: String) {
+        val cleaned = name.trim().ifEmpty { DEFAULT_ASSISTANT_NAME }
+        prefs.edit().putString(KEY_ASSISTANT_NAME, cleaned).apply()
+    }
+
+    fun getUserName(): String =
+        prefs.getString(KEY_USER_NAME, "").orEmpty().trim()
+
+    fun saveUserName(name: String) {
+        prefs.edit().putString(KEY_USER_NAME, name.trim()).apply()
+    }
+
+    fun isAlwaysListeningEnabled(): Boolean =
+        prefs.getBoolean(KEY_ALWAYS_LISTENING_ENABLED, false)
+
+    fun setAlwaysListeningEnabled(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_ALWAYS_LISTENING_ENABLED, enabled)
+            .putBoolean(KEY_ALWAYS_LISTENING_INITIALIZED, true)
+            .apply()
+    }
+
+    fun enableAlwaysListeningOnFirstKeySave(): Boolean {
+        if (!prefs.getBoolean(KEY_ALWAYS_LISTENING_INITIALIZED, false)) {
+            prefs.edit()
+                .putBoolean(KEY_ALWAYS_LISTENING_ENABLED, true)
+                .putBoolean(KEY_ALWAYS_LISTENING_INITIALIZED, true)
+                .apply()
+            return true
+        }
+        return isAlwaysListeningEnabled()
     }
 }

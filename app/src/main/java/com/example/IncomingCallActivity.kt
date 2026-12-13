@@ -84,9 +84,11 @@ class IncomingCallActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
 
+        val assistantName = com.example.live.AppSettingsStore(this).getAssistantName()
         setContent {
             MusaediTheme {
                 IncomingCallScreen(
+                    assistantName = assistantName,
                     reason = reason,
                     onAnswer = ::answerCall,
                     onDecline = ::declineCall
@@ -147,6 +149,7 @@ class IncomingCallActivity : ComponentActivity() {
 
 @Composable
 private fun IncomingCallScreen(
+    assistantName: String,
     reason: String,
     onAnswer: () -> Unit,
     onDecline: () -> Unit
@@ -187,7 +190,7 @@ private fun IncomingCallScreen(
                     .padding(top = 20.dp)
             ) {
                 Text(
-                    text = stringResource(R.string.incoming_call_title),
+                    text = "$assistantName بيتصل بيك",
                     style = MaterialTheme.typography.headlineMedium,
                     color = TextPrimary,
                     textAlign = TextAlign.Center

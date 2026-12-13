@@ -193,7 +193,7 @@ fun CallScreen(
                         )
                     ) {
                         Text(
-                            text = stringResource(R.string.call_assistant_name),
+                            text = uiState.assistantName,
                             style = MaterialTheme.typography.headlineLarge,
                             color = TextPrimary
                         )

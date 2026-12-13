@@ -34,10 +34,13 @@ import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -94,6 +97,8 @@ import java.util.Locale
 @Composable
 fun SetupScreen(
     initialKey: String,
+    initialAssistantName: String,
+    initialUserName: String,
     canCancel: Boolean,
     scheduledCalls: List<ScheduledCall>,
     dailySummaryHour: Int,
@@ -101,15 +106,19 @@ fun SetupScreen(
     selectedVoiceName: String,
     selectedPersona: PersonaOption,
     isNotificationAccessEnabled: Boolean,
+    isScreenReaderEnabled: Boolean,
     isFloatingBubbleEnabled: Boolean,
-    onSaveKey: (String) -> Unit,
+    isAlwaysListeningEnabled: Boolean,
+    onSaveSetup: (key: String, assistantName: String, userName: String) -> Unit,
     onOpenMemory: () -> Unit,
     onCancelScheduledCall: (Int) -> Unit,
     onUpdateDailySummaryTime: (Int, Int) -> Unit,
     onSelectVoice: (String) -> Unit,
     onSelectPersona: (PersonaOption) -> Unit,
     onOpenNotificationAccessSettings: () -> Unit,
+    onOpenScreenReaderSettings: () -> Unit,
     onToggleFloatingBubble: (Boolean) -> Unit,
+    onToggleAlwaysListening: (Boolean) -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -119,6 +128,8 @@ fun SetupScreen(
 
     val context = LocalContext.current
     var keyText by remember(initialKey) { mutableStateOf(initialKey) }
+    var assistantNameText by remember(initialAssistantName) { mutableStateOf(initialAssistantName) }
+    var userNameText by remember(initialUserName) { mutableStateOf(initialUserName) }
     var showVoiceDialog by remember { mutableStateOf(false) }
     var showPersonaDialog by remember { mutableStateOf(false) }
 
@@ -225,15 +236,88 @@ fun SetupScreen(
                         unfocusedBorderColor = ObsidianOutline,
                         cursorColor = CalmMint
                     ),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     keyboardActions = KeyboardActions(
                         onDone = {
                             if (trimmed.isNotEmpty()) {
-                                onSaveKey(trimmed)
+                                onSaveSetup(trimmed, assistantNameText, userNameText)
                             }
                         }
                     )
                 )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = assistantNameText,
+                        onValueChange = { assistantNameText = it },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("assistant_name_input"),
+                        singleLine = true,
+                        label = {
+                            Text(
+                                text = stringResource(R.string.setup_assistant_name_label),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = TextPrimary,
+                            textDirection = TextDirection.ContentOrRtl
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = ChatFieldBg,
+                            unfocusedContainerColor = ChatFieldBg,
+                            focusedBorderColor = CalmMint,
+                            unfocusedBorderColor = ObsidianOutline,
+                            focusedLabelColor = CalmMint,
+                            unfocusedLabelColor = TextSecondary,
+                            cursorColor = CalmMint
+                        )
+                    )
+
+                    OutlinedTextField(
+                        value = userNameText,
+                        onValueChange = { userNameText = it },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("user_name_input"),
+                        singleLine = true,
+                        label = {
+                            Text(
+                                text = stringResource(R.string.setup_user_name_label),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = null,
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = TextPrimary,
+                            textDirection = TextDirection.ContentOrRtl
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = ChatFieldBg,
+                            unfocusedContainerColor = ChatFieldBg,
+                            focusedBorderColor = CalmMint,
+                            unfocusedBorderColor = ObsidianOutline,
+                            focusedLabelColor = CalmMint,
+                            unfocusedLabelColor = TextSecondary,
+                            cursorColor = CalmMint
+                        )
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(4.dp))
 
@@ -260,7 +344,7 @@ fun SetupScreen(
                 Button(
                     onClick = {
                         if (trimmed.isNotEmpty()) {
-                            onSaveKey(trimmed)
+                            onSaveSetup(trimmed, assistantNameText, userNameText)
                         }
                     },
                     enabled = trimmed.isNotEmpty(),
@@ -363,6 +447,23 @@ fun SetupScreen(
 
                 HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.5f))
 
+                SetupOptionRow(
+                    icon = Icons.Rounded.Visibility,
+                    iconTint = if (isScreenReaderEnabled) CalmMint else WarmAmber,
+                    title = stringResource(R.string.setup_screen_reader_title),
+                    subtitle = stringResource(
+                        if (isScreenReaderEnabled) {
+                            R.string.setup_notification_access_enabled
+                        } else {
+                            R.string.setup_notification_access_disabled
+                        }
+                    ),
+                    testTagName = "screen_reader_button",
+                    onClick = onOpenScreenReaderSettings
+                )
+
+                HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.5f))
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -391,6 +492,45 @@ fun SetupScreen(
                         checked = isFloatingBubbleEnabled,
                         onCheckedChange = onToggleFloatingBubble,
                         modifier = Modifier.testTag("floating_bubble_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ObsidianVoid,
+                            checkedTrackColor = CalmMint,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = ObsidianSurfaceHigh
+                        )
+                    )
+                }
+
+                HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.5f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Hearing,
+                            contentDescription = null,
+                            tint = CalmMint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = stringResource(R.string.setup_always_listening_label),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary
+                        )
+                    }
+                    Switch(
+                        checked = isAlwaysListeningEnabled,
+                        onCheckedChange = onToggleAlwaysListening,
+                        modifier = Modifier.testTag("always_listening_switch"),
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = ObsidianVoid,
                             checkedTrackColor = CalmMint,

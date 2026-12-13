@@ -2,9 +2,18 @@ package com.example.live
 
 import android.content.Context
 import android.net.Uri
+import android.provider.Settings
 import android.util.Base64
 import android.util.Log
+import com.example.actions.DeviceActionsHelper
 import com.example.calls.CallScheduler
+import com.example.overlay.TapConfirmationBridge
+import com.example.screen.ScreenReaderService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -42,10 +51,12 @@ class GeminiLiveSocket(
     private val onGoAway: () -> Unit,
     private val onScheduledCallsChanged: () -> Unit,
     private val onMemoryChanged: () -> Unit,
+    private val onRequestContactsPermission: () -> Unit = {},
     private val onFatalFailure: (errorMessage: String) -> Unit,
     private val onDisconnected: (reason: String?) -> Unit
 ) {
     private val appContext = context.applicationContext
+    private val toolScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -161,39 +172,139 @@ class GeminiLiveSocket(
             JSONArray().put(JSONObject().put("text", effectivePrompt))
         )
 
-        val delayProp = JSONObject()
-            .put("type", "INTEGER")
-            .put("description", "بعد كام دقيقة يرن")
-        val reasonProp = JSONObject()
-            .put("type", "STRING")
-            .put("description", "سبب المكالمة")
-        val scheduleProps = JSONObject()
-            .put("delayMinutes", delayProp)
-            .put("reason", reasonProp)
-        val scheduleParams = JSONObject()
-            .put("type", "OBJECT")
-            .put("properties", scheduleProps)
-            .put("required", JSONArray().put("delayMinutes"))
         val scheduleCallDecl = JSONObject()
             .put("name", "schedule_call")
-            .put("description", "جدول مكالمة من مساعدي للمستخدم بعد عدد دقايق")
-            .put("parameters", scheduleParams)
+            .put("description", "جدول مكالمة من المندوب للمستخدم بعد عدد دقايق")
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject()
+                            .put(
+                                "delayMinutes",
+                                JSONObject()
+                                    .put("type", "INTEGER")
+                                    .put("description", "بعد كام دقيقة يرن")
+                            )
+                            .put(
+                                "reason",
+                                JSONObject()
+                                    .put("type", "STRING")
+                                    .put("description", "سبب المكالمة")
+                            )
+                    )
+            )
 
-        val correctionTextProp = JSONObject()
-            .put("type", "STRING")
-            .put("description", "نص التصحيح اللي المستخدم قاله")
-        val correctionParams = JSONObject()
-            .put("type", "OBJECT")
-            .put("properties", JSONObject().put("text", correctionTextProp))
-            .put("required", JSONArray().put("text"))
         val saveCorrectionDecl = JSONObject()
             .put("name", "save_correction")
             .put("description", "احفظ تصحيح من المستخدم عشان متكررش الغلط تاني")
-            .put("parameters", correctionParams)
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject().put(
+                            "text",
+                            JSONObject()
+                                .put("type", "STRING")
+                                .put("description", "نص التصحيح اللي المستخدم قاله")
+                        )
+                    )
+            )
+
+        val openAppDecl = JSONObject()
+            .put("name", "open_app")
+            .put("description", "افتح تطبيق على موبايل المستخدم بالاسم")
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject().put(
+                            "name",
+                            JSONObject()
+                                .put("type", "STRING")
+                                .put("description", "اسم التطبيق المطلوب فتحه")
+                        )
+                    )
+            )
+
+        val dialContactDecl = JSONObject()
+            .put("name", "dial_contact")
+            .put("description", "دور على اسم في جهات الاتصال وافتح شاشة الاتصال برقمه")
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject().put(
+                            "name",
+                            JSONObject()
+                                .put("type", "STRING")
+                                .put("description", "اسم الشخص المطلوب الاتصال به")
+                        )
+                    )
+            )
+
+        val readNotificationsDecl = JSONObject()
+            .put("name", "read_notifications")
+            .put("description", "اقرأ آخر الإشعارات والرسايل اللي وصلت على الموبايل")
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject().put(
+                            "count",
+                            JSONObject()
+                                .put("type", "INTEGER")
+                                .put("description", "عدد الإشعارات المطلوبة")
+                        )
+                    )
+            )
+
+        val readScreenDecl = JSONObject()
+            .put("name", "read_screen")
+            .put("description", "اقرأ الكلام اللي ظاهر على شاشة الموبايل دلوقتي")
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", JSONObject())
+            )
+
+        val tapOnScreenDecl = JSONObject()
+            .put("name", "tap_on_screen")
+            .put("description", "دوس على زرار على الشاشة بعد أخذ موافقة المستخدم")
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject().put(
+                            "label",
+                            JSONObject()
+                                .put("type", "STRING")
+                                .put("description", "اسم أو نص الزرار المطلوب الضغط عليه")
+                        )
+                    )
+            )
 
         val declarations = JSONArray()
             .put(scheduleCallDecl)
             .put(saveCorrectionDecl)
+            .put(openAppDecl)
+            .put(dialContactDecl)
+            .put(readNotificationsDecl)
+            .put(readScreenDecl)
+            .put(tapOnScreenDecl)
         val toolsArray = JSONArray().put(
             JSONObject().put("functionDeclarations", declarations)
         )
@@ -302,53 +413,146 @@ class GeminiLiveSocket(
 
     private fun handleToolCall(toolCall: JSONObject) {
         val functionCalls = toolCall.optJSONArray("functionCalls") ?: return
-        val functionResponses = JSONArray()
+        toolScope.launch {
+            val functionResponses = JSONArray()
 
-        for (i in 0 until functionCalls.length()) {
-            val fc = functionCalls.optJSONObject(i) ?: continue
-            val callId = fc.optString("id")
-            val name = fc.optString("name")
-            val args = fc.optJSONObject("args")
+            for (i in 0 until functionCalls.length()) {
+                val fc = functionCalls.optJSONObject(i) ?: continue
+                val callId = fc.optString("id")
+                val name = fc.optString("name")
+                val args = fc.optJSONObject("args")
 
-            when (name) {
-                "schedule_call" -> {
-                    val delayMinutes = args?.optDouble("delayMinutes", 1.0)
-                        ?.toInt()
-                        ?.coerceAtLeast(1)
-                        ?: 1
-                    val reason = args?.optString("reason", "").orEmpty()
+                val resultText: String? = when (name) {
+                    "schedule_call" -> {
+                        val rawDelay = args?.optDouble("delayMinutes", 1.0) ?: 1.0
+                        val delayMinutes = if (rawDelay.isNaN()) 1 else rawDelay.toInt().coerceAtLeast(1)
+                        val reason = args?.optString("reason", "").orEmpty()
+                        CallScheduler.schedule(appContext, delayMinutes, reason)
+                        onScheduledCallsChanged()
+                        "تم جدولة المكالمة بعد $delayMinutes دقيقة"
+                    }
 
-                    CallScheduler.schedule(appContext, delayMinutes, reason)
-                    onScheduledCallsChanged()
+                    "save_correction" -> {
+                        val text = args?.optString("text", "").orEmpty().trim()
+                        if (text.isNotEmpty()) {
+                            MemoryStore(appContext).addTagged(text, CORRECTION_TAG)
+                            onMemoryChanged()
+                        }
+                        "تم حفظ التصحيح"
+                    }
 
-                    val responseObj = JSONObject()
-                        .put("id", callId)
-                        .put("name", "schedule_call")
-                        .put("response", JSONObject().put("result", "تم جدولة المكالمة"))
-                    functionResponses.put(responseObj)
+                    "open_app" -> {
+                        val appName = args?.optString("name", "").orEmpty()
+                        DeviceActionsHelper.openApp(appContext, appName)
+                    }
+
+                    "dial_contact" -> {
+                        val contactName = args?.optString("name", "").orEmpty()
+                        DeviceActionsHelper.dialContact(
+                            context = appContext,
+                            rawName = contactName,
+                            onRequestContactsPermission = onRequestContactsPermission
+                        )
+                    }
+
+                    "read_notifications" -> {
+                        val rawCount = args?.optDouble("count", 5.0) ?: 5.0
+                        val count = if (rawCount.isNaN()) 5 else rawCount.toInt()
+                        DeviceActionsHelper.readNotifications(appContext, count)
+                    }
+
+                    "read_screen" -> {
+                        val service = ScreenReaderService.instance
+                        if (service == null) {
+                            "خدمة قراءة الشاشة مش متفعّلة من الإعدادات"
+                        } else {
+                            val visible = service.readVisibleText()
+                            val screenshotJpeg = service.takeScreenBitmap()
+                            if (screenshotJpeg != null && screenshotJpeg.isNotEmpty()) {
+                                sendRealtimeVideo(screenshotJpeg)
+                            }
+                            visible.ifBlank { "مفيش كلام واضح على الشاشة، وبعت لك صورة للشاشة" }
+                        }
+                    }
+
+                    "tap_on_screen" -> {
+                        handleTapOnScreen(args?.optString("label", "").orEmpty())
+                    }
+
+                    else -> null
                 }
 
-                "save_correction" -> {
-                    val text = args?.optString("text", "").orEmpty().trim()
-                    if (text.isNotEmpty()) {
-                        MemoryStore(appContext).addTagged(text, CORRECTION_TAG)
-                        onMemoryChanged()
-                    }
+                if (resultText != null) {
                     val responseObj = JSONObject()
                         .put("id", callId)
-                        .put("name", "save_correction")
-                        .put("response", JSONObject().put("result", "تم حفظ التصحيح"))
+                        .put("name", name)
+                        .put("response", JSONObject().put("result", resultText))
                     functionResponses.put(responseObj)
                 }
             }
+
+            if (functionResponses.length() > 0) {
+                val payload = JSONObject().put(
+                    "toolResponse",
+                    JSONObject().put("functionResponses", functionResponses)
+                ).toString()
+                webSocket?.send(payload)
+            }
+        }
+    }
+
+    private suspend fun handleTapOnScreen(rawLabel: String): String {
+        val label = rawLabel.trim()
+        if (label.isEmpty()) {
+            return "مش لاقي زرار بالاسم ده"
         }
 
-        if (functionResponses.length() > 0) {
-            val payload = JSONObject().put(
-                "toolResponse",
-                JSONObject().put("functionResponses", functionResponses)
-            ).toString()
-            webSocket?.send(payload)
+        val lower = label.lowercase()
+        val forbiddenTerms = listOf(
+            "دفع",
+            "شراء",
+            "تحويل",
+            "تأكيد الدفع",
+            "تاكيد الدفع",
+            "ارسال فلوس",
+            "إرسال فلوس",
+            "payment",
+            "buy",
+            "pay",
+            "transfer",
+            "purchase"
+        )
+        if (forbiddenTerms.any { lower.contains(it) }) {
+            return "ده زرار فيه فلوس، دوسه انت"
+        }
+
+        val service = ScreenReaderService.instance
+            ?: return "خدمة قراءة الشاشة مش متفعّلة من الإعدادات"
+
+        val node = service.findNodeByText(label)
+        if (node == null) {
+            val visible = service.readVisibleText()
+            return if (visible.isNotBlank()) {
+                "مش لاقي زرار بالاسم ده. الكلام اللي ظاهر على الشاشة:\n$visible"
+            } else {
+                "مش لاقي زرار بالاسم ده"
+            }
+        }
+
+        if (!Settings.canDrawOverlays(appContext)) {
+            return "لازم تفعّل إذن الظهور فوق التطبيقات الأول"
+        }
+
+        val approved = TapConfirmationBridge.requestConfirmation(appContext, label)
+        if (!approved) {
+            return "المستخدم رفض"
+        }
+
+        val targetNode = service.findNodeByText(label) ?: node
+        return if (service.performClickOn(targetNode)) {
+            "تم الضغط على $label"
+        } else {
+            "مش لاقي زرار بالاسم ده"
         }
     }
 
@@ -445,6 +649,7 @@ class GeminiLiveSocket(
 
     fun close() {
         closedByClient = true
+        toolScope.cancel()
         try {
             webSocket?.close(1000, "Client closed")
         } catch (_: Exception) {}

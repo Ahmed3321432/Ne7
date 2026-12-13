@@ -604,6 +604,9 @@ class LiveAudioEngine(private val context: Context) {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
 
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    return@launch
+                }
                 voiceNotePlayerTrack = track
                 track.play()
 
