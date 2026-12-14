@@ -98,6 +98,7 @@ data class CallUiState(
     val isScreenReaderEnabled: Boolean = false,
     val isFloatingBubbleEnabled: Boolean = false,
     val isAlwaysListeningEnabled: Boolean = false,
+    val alwaysListeningStatus: ConnectionStatus = ConnectionStatus.IDLE,
     val isDrivingMode: Boolean = false,
     val isEnglishMode: Boolean = false,
     val assistantName: String = DEFAULT_ASSISTANT_NAME,
@@ -240,6 +241,11 @@ class CallViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             liveManager.connectionStatus.collect { status ->
                 _uiState.update { it.copy(connectionStatus = status) }
+            }
+        }
+        viewModelScope.launch {
+            AlwaysListeningCoordinator.sessionStatus.collect { status ->
+                _uiState.update { it.copy(alwaysListeningStatus = status) }
             }
         }
         viewModelScope.launch {

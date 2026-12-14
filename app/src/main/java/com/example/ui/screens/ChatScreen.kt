@@ -149,14 +149,36 @@ fun ChatScreen(
         }
     }
 
+    val effectiveConnectionStatus = if (uiState.isAlwaysListeningEnabled &&
+        uiState.alwaysListeningStatus != ConnectionStatus.IDLE
+    ) {
+        when {
+            uiState.alwaysListeningStatus == ConnectionStatus.RECONNECTING ||
+                uiState.alwaysListeningStatus == ConnectionStatus.ERROR ||
+                uiState.alwaysListeningStatus == ConnectionStatus.CONNECTING ->
+                ConnectionStatus.RECONNECTING
+            uiState.connectionStatus == ConnectionStatus.RECONNECTING ||
+                uiState.connectionStatus == ConnectionStatus.ERROR ->
+                ConnectionStatus.RECONNECTING
+            uiState.alwaysListeningStatus == ConnectionStatus.CONNECTED ->
+                ConnectionStatus.CONNECTED
+            else -> uiState.connectionStatus
+        }
+    } else {
+        uiState.connectionStatus
+    }
+
+    val isReconnectingState = effectiveConnectionStatus == ConnectionStatus.RECONNECTING ||
+        effectiveConnectionStatus == ConnectionStatus.ERROR ||
+        effectiveConnectionStatus == ConnectionStatus.CONNECTING
+
     val headerSubtitle = when {
         uiState.isRecordingVoiceNote -> stringResource(R.string.chat_status_listening)
-        uiState.connectionStatus == ConnectionStatus.RECONNECTING ->
-            stringResource(R.string.chat_status_reconnecting)
+        isReconnectingState -> stringResource(R.string.chat_status_reconnecting)
         uiState.isAssistantReplying -> stringResource(R.string.chat_status_thinking)
-        uiState.connectionStatus == ConnectionStatus.CONNECTED ->
+        effectiveConnectionStatus == ConnectionStatus.CONNECTED ->
             stringResource(R.string.chat_status_online)
-        else -> stringResource(R.string.call_connecting)
+        else -> stringResource(R.string.chat_status_reconnecting)
     }
 
     Scaffold(
@@ -173,7 +195,7 @@ fun ChatScreen(
                 isAssistantSpeaking = uiState.playingVoiceNoteId != null &&
                     uiState.playingVoiceNoteId.startsWith("voice_"),
                 isListening = uiState.isRecordingVoiceNote,
-                isReconnecting = uiState.connectionStatus == ConnectionStatus.RECONNECTING,
+                isReconnecting = isReconnectingState,
                 isEnglishMode = uiState.isEnglishMode,
                 onOpenSetup = onOpenSetup,
                 onImportantNotificationsClick = onImportantNotificationsClick,

@@ -11,13 +11,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -32,19 +28,18 @@ import com.example.live.LiveMode
 import com.example.live.MemoryStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "AlwaysListeningService"
 private const val CHANNEL_ID = "musaedi_always_listening"
 private const val NOTIFICATION_ID = 4403
-private const val CONVERSATION_IDLE_TIMEOUT_MS = 12_000L
+private const val CONVERSATION_WINDOW_MS = 30_000L
+private const val UTTERANCE_GAP_RESET_MS = 2_500L
 
 object AlwaysListeningCoordinator {
     @Volatile
@@ -54,11 +49,18 @@ object AlwaysListeningCoordinator {
     @Volatile
     var onMicBusyChanged: ((Boolean) -> Unit)? = null
 
+    private val _sessionStatus = MutableStateFlow(ConnectionStatus.IDLE)
+    val sessionStatus: StateFlow<ConnectionStatus> = _sessionStatus.asStateFlow()
+
     fun setForegroundMicBusy(busy: Boolean) {
         if (isForegroundMicBusy != busy) {
             isForegroundMicBusy = busy
             onMicBusyChanged?.invoke(busy)
         }
+    }
+
+    fun updateSessionStatus(status: ConnectionStatus) {
+        _sessionStatus.value = status
     }
 }
 
@@ -73,9 +75,6 @@ class AlwaysListeningService : Service() {
     private lateinit var audioEngine: LiveAudioEngine
     private lateinit var liveManager: GeminiLiveCallManager
 
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var activeTurnWatchdogJob: Job? = null
-
     @Volatile
     var silentMode: Boolean = false
         private set
@@ -85,19 +84,19 @@ class AlwaysListeningService : Service() {
         private set
 
     @Volatile
-    private var isInWakeConversation = false
+    private var conversationWindowUntilMs: Long = 0L
 
     @Volatile
     private var isCurrentTurnReplyAllowed = false
 
     @Volatile
-    private var waitingForLiveTurnEnd = false
+    private var isMicCaptureRunning = false
 
     @Volatile
     private var isServiceDestroyed = false
 
     @Volatile
-    private var lastConversationActivityMs = 0L
+    private var lastInputChunkAtMs = 0L
 
     private val liveInputTranscriptBuffer = StringBuilder()
     private val pendingAudioChunks = ArrayDeque<ByteArray>()
@@ -125,11 +124,9 @@ class AlwaysListeningService : Service() {
                 synchronized(audioGateLock) {
                     pendingAudioChunks.clear()
                     isCurrentTurnReplyAllowed = false
-                    waitingForLiveTurnEnd = false
+                    liveInputTranscriptBuffer.clear()
                 }
-                if (isInWakeConversation) {
-                    audioEngine.onAssistantInterrupted()
-                }
+                audioEngine.onAssistantInterrupted()
             },
             onCallTranscriptLine = {},
             onChatTextDelta = { _, _ -> },
@@ -148,13 +145,19 @@ class AlwaysListeningService : Service() {
             isAlwaysListeningSession = true
         )
 
+        scope.launch {
+            liveManager.connectionStatus.collect { status ->
+                AlwaysListeningCoordinator.updateSessionStatus(status)
+            }
+        }
+
         AlwaysListeningCoordinator.onMicBusyChanged = { busy ->
             mainHandler.post {
                 if (isServiceDestroyed) return@post
                 if (busy) {
-                    endWakeConversationAndPause()
+                    pauseMicForForeground()
                 } else {
-                    scheduleStandbyWatch(400L)
+                    ensureMicCaptureStarted()
                 }
             }
         }
@@ -197,137 +200,58 @@ class AlwaysListeningService : Service() {
             return START_NOT_STICKY
         }
 
-        // Keep Live session connected in the background
+        // Open the Live session once and keep it open for the life of the service
         liveManager.setMode(LiveMode.CALL)
         liveManager.startSession(LiveMode.CALL)
 
-        if (!AlwaysListeningCoordinator.isForegroundMicBusy && !isInWakeConversation) {
-            scheduleStandbyWatch(250L)
-        }
+        // Start AudioRecord once and keep it open without recreating per turn or on reconnects
+        ensureMicCaptureStarted()
         return START_STICKY
     }
 
-    private fun scheduleStandbyWatch(delayMs: Long) {
-        mainHandler.removeCallbacks(startRecognizerRunnable)
-        if (!isServiceDestroyed &&
-            !isInWakeConversation &&
-            !AlwaysListeningCoordinator.isForegroundMicBusy &&
-            settingsStore.isAlwaysListeningEnabled() &&
-            apiKeyStore.hasKey()
-        ) {
-            mainHandler.postDelayed(startRecognizerRunnable, delayMs)
-        }
-    }
-
-    private val startRecognizerRunnable = Runnable {
-        startWakeWordRecognizer()
-    }
-
-    private fun startWakeWordRecognizer() {
+    private fun ensureMicCaptureStarted() {
         if (isServiceDestroyed ||
-            isInWakeConversation ||
+            isMicCaptureRunning ||
             AlwaysListeningCoordinator.isForegroundMicBusy ||
             !settingsStore.isAlwaysListeningEnabled() ||
             !apiKeyStore.hasKey()
         ) {
             return
         }
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!micGranted) return
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            return
-        }
-
-        try {
-            destroySpeechRecognizer()
-            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
-            speechRecognizer = recognizer
-            recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    // Wait for final result so we have the full sentence before deciding
-                }
-
-                override fun onResults(results: Bundle?) {
-                    val matches = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        .orEmpty()
-                    val best = matches.firstOrNull().orEmpty().trim()
-                    handleTranscribedSentence(best)
-                }
-
-                override fun onError(error: Int) {
-                    if (!isServiceDestroyed &&
-                        !isInWakeConversation &&
-                        !AlwaysListeningCoordinator.isForegroundMicBusy
-                    ) {
-                        val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 800L else 350L
-                        scheduleStandbyWatch(backoff)
-                    }
-                }
-            })
-
-            val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        isMicCaptureRunning = true
+        audioEngine.start { micChunk ->
+            if (!AlwaysListeningCoordinator.isForegroundMicBusy) {
+                liveManager.sendMicAudio(micChunk)
             }
-            recognizer.startListening(recognizerIntent)
-        } catch (e: Exception) {
-            Log.w(TAG, "SpeechRecognizer restart error", e)
-            scheduleStandbyWatch(1000L)
         }
     }
 
-    private fun handleTranscribedSentence(sentence: String) {
-        if (sentence.isEmpty() || AlwaysListeningCoordinator.isForegroundMicBusy) {
-            scheduleStandbyWatch(250L)
-            return
-        }
-
-        lastInputTranscription = sentence
-        val assistantName = settingsStore.getAssistantName()
-
-        if (containsSilenceCommand(sentence)) {
-            silentMode = true
-            suppressAndStayListening()
-            return
-        }
-
-        if (!startsWithWakePhrase(sentence, assistantName)) {
-            // Wake phrase absent (or silentMode waiting for assistant name):
-            // suppress completely — do not play audio, do not add chat bubble, do not start a turn.
-            suppressAndStayListening()
-            return
-        }
-
-        silentMode = false
-        beginWakeConversation(sentence)
-    }
-
-    private fun suppressAndStayListening() {
+    private fun pauseMicForForeground() {
         synchronized(audioGateLock) {
             isCurrentTurnReplyAllowed = false
-            waitingForLiveTurnEnd = false
             pendingAudioChunks.clear()
+            liveInputTranscriptBuffer.clear()
         }
-        scheduleStandbyWatch(250L)
+        if (isMicCaptureRunning) {
+            isMicCaptureRunning = false
+            audioEngine.stop()
+        }
+    }
+
+    private fun isConversationWindowActive(now: Long = System.currentTimeMillis()): Boolean {
+        return !silentMode && now < conversationWindowUntilMs
     }
 
     private fun handleIncomingLiveAudio(pcmBytes: ByteArray) {
-        if (!isInWakeConversation || silentMode || AlwaysListeningCoordinator.isForegroundMicBusy) {
+        if (silentMode || AlwaysListeningCoordinator.isForegroundMicBusy) {
             return
         }
-        lastConversationActivityMs = System.currentTimeMillis()
         synchronized(audioGateLock) {
             if (silentMode) return
             if (isCurrentTurnReplyAllowed) {
@@ -342,7 +266,12 @@ class AlwaysListeningService : Service() {
 
     private fun handleLiveInputTranscriptionChunk(chunk: String) {
         if (chunk.isEmpty()) return
+        val now = System.currentTimeMillis()
         val accumulated = synchronized(audioGateLock) {
+            if (lastInputChunkAtMs > 0L && now - lastInputChunkAtMs > UTTERANCE_GAP_RESET_MS) {
+                liveInputTranscriptBuffer.clear()
+            }
+            lastInputChunkAtMs = now
             liveInputTranscriptBuffer.append(chunk)
             liveInputTranscriptBuffer.toString().trim()
         }
@@ -352,23 +281,24 @@ class AlwaysListeningService : Service() {
 
         if (containsSilenceCommand(accumulated)) {
             silentMode = true
+            conversationWindowUntilMs = 0L
             synchronized(audioGateLock) {
                 isCurrentTurnReplyAllowed = false
-                waitingForLiveTurnEnd = false
                 pendingAudioChunks.clear()
             }
             audioEngine.onAssistantInterrupted()
-            mainHandler.post {
-                if (!isServiceDestroyed) {
-                    endWakeConversationAndResumeStandby()
-                }
-            }
             return
         }
 
         val assistantName = settingsStore.getAssistantName()
-        if (startsWithWakePhrase(accumulated, assistantName)) {
+        val wokeNow = isWakeMatch(accumulated, assistantName)
+        if (wokeNow) {
             silentMode = false
+            conversationWindowUntilMs = now + CONVERSATION_WINDOW_MS
+        }
+
+        val allowReply = wokeNow || isConversationWindowActive(now)
+        if (allowReply) {
             val toFlush = synchronized(audioGateLock) {
                 isCurrentTurnReplyAllowed = true
                 val list = pendingAudioChunks.toList()
@@ -376,7 +306,7 @@ class AlwaysListeningService : Service() {
                 list
             }
             toFlush.forEach { buffered ->
-                if (isInWakeConversation && !silentMode) {
+                if (!silentMode && !AlwaysListeningCoordinator.isForegroundMicBusy) {
                     audioEngine.enqueueAssistantAudio(buffered)
                 }
             }
@@ -384,115 +314,31 @@ class AlwaysListeningService : Service() {
     }
 
     private fun handleLiveTurnComplete() {
-        if (!isInWakeConversation) return
-        lastConversationActivityMs = System.currentTimeMillis()
-        val wasAllowed = synchronized(audioGateLock) {
-            val allowed = isCurrentTurnReplyAllowed && !silentMode
+        val now = System.currentTimeMillis()
+        val toFlushIfWindowTurnHadNoTranscript: List<ByteArray>
+        val wasAllowed: Boolean
+        synchronized(audioGateLock) {
+            val emptyTranscriptInActiveWindow = liveInputTranscriptBuffer.isEmpty() &&
+                isConversationWindowActive(now) &&
+                pendingAudioChunks.isNotEmpty()
+            toFlushIfWindowTurnHadNoTranscript = if (emptyTranscriptInActiveWindow) {
+                pendingAudioChunks.toList()
+            } else {
+                emptyList()
+            }
+            wasAllowed = (!silentMode && (isCurrentTurnReplyAllowed || emptyTranscriptInActiveWindow))
             isCurrentTurnReplyAllowed = false
-            waitingForLiveTurnEnd = false
             pendingAudioChunks.clear()
             liveInputTranscriptBuffer.clear()
-            allowed
+        }
+        toFlushIfWindowTurnHadNoTranscript.forEach { buffered ->
+            if (!silentMode && !AlwaysListeningCoordinator.isForegroundMicBusy) {
+                audioEngine.enqueueAssistantAudio(buffered)
+            }
         }
         if (wasAllowed) {
             audioEngine.onAssistantTurnComplete()
         }
-    }
-
-    private fun beginWakeConversation(initialUtterance: String) {
-        if (AlwaysListeningCoordinator.isForegroundMicBusy || silentMode) return
-        destroySpeechRecognizer()
-        synchronized(audioGateLock) {
-            liveInputTranscriptBuffer.clear()
-            pendingAudioChunks.clear()
-            isCurrentTurnReplyAllowed = true
-            waitingForLiveTurnEnd = true
-        }
-        isInWakeConversation = true
-        lastConversationActivityMs = System.currentTimeMillis()
-
-        liveManager.setMode(LiveMode.CALL)
-        liveManager.startSession(LiveMode.CALL)
-
-        audioEngine.start { micChunk ->
-            if (isInWakeConversation && !AlwaysListeningCoordinator.isForegroundMicBusy) {
-                if (audioEngine.userVoiceLevel.value > 0.06f) {
-                    lastConversationActivityMs = System.currentTimeMillis()
-                }
-                liveManager.sendMicAudio(micChunk)
-            }
-        }
-
-        scope.launch {
-            withTimeoutOrNull(8_000L) {
-                liveManager.connectionStatus.first {
-                    it == ConnectionStatus.CONNECTED || it == ConnectionStatus.ERROR
-                }
-            }
-            if (isInWakeConversation &&
-                !silentMode &&
-                liveManager.connectionStatus.value == ConnectionStatus.CONNECTED
-            ) {
-                liveManager.sendCallNudge(initialUtterance)
-                lastConversationActivityMs = System.currentTimeMillis()
-            }
-        }
-
-        activeTurnWatchdogJob?.cancel()
-        activeTurnWatchdogJob = scope.launch {
-            while (isActive && isInWakeConversation) {
-                delay(250L)
-                if (audioEngine.isAssistantSpeaking.value || audioEngine.userVoiceLevel.value > 0.06f) {
-                    lastConversationActivityMs = System.currentTimeMillis()
-                }
-                val finishedCurrentReply = !waitingForLiveTurnEnd && !audioEngine.isAssistantSpeaking.value
-                val timedOut = System.currentTimeMillis() - lastConversationActivityMs >= CONVERSATION_IDLE_TIMEOUT_MS &&
-                    !audioEngine.isAssistantSpeaking.value
-                if (finishedCurrentReply || timedOut || silentMode) {
-                    mainHandler.post {
-                        endWakeConversationAndResumeStandby()
-                    }
-                    break
-                }
-            }
-        }
-    }
-
-    private fun endWakeConversationAndPause() {
-        activeTurnWatchdogJob?.cancel()
-        activeTurnWatchdogJob = null
-        isInWakeConversation = false
-        synchronized(audioGateLock) {
-            isCurrentTurnReplyAllowed = false
-            waitingForLiveTurnEnd = false
-            pendingAudioChunks.clear()
-            liveInputTranscriptBuffer.clear()
-        }
-        destroySpeechRecognizer()
-        audioEngine.stop()
-    }
-
-    private fun endWakeConversationAndResumeStandby() {
-        activeTurnWatchdogJob?.cancel()
-        activeTurnWatchdogJob = null
-        isInWakeConversation = false
-        synchronized(audioGateLock) {
-            isCurrentTurnReplyAllowed = false
-            waitingForLiveTurnEnd = false
-            pendingAudioChunks.clear()
-            liveInputTranscriptBuffer.clear()
-        }
-        audioEngine.stop()
-        scheduleStandbyWatch(350L)
-    }
-
-    private fun destroySpeechRecognizer() {
-        mainHandler.removeCallbacks(startRecognizerRunnable)
-        try {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {}
-        speechRecognizer = null
     }
 
     private fun containsSilenceCommand(sentence: String): Boolean {
@@ -501,16 +347,88 @@ class AlwaysListeningService : Service() {
         return SILENCE_COMMAND_REGEX.containsMatchIn(norm)
     }
 
-    private fun startsWithWakePhrase(sentence: String, assistantName: String): Boolean {
+    private fun isWakeMatch(sentence: String, assistantName: String): Boolean {
         val normSentence = normalizeArabic(sentence)
         val normName = normalizeArabic(assistantName)
-        if (normName.isEmpty()) return false
+        if (normSentence.isEmpty() || normName.isEmpty()) return false
 
-        val yaPrefix = "يا $normName"
-        return normSentence == yaPrefix ||
-            normSentence.startsWith("$yaPrefix ") ||
-            normSentence == normName ||
-            normSentence.startsWith("$normName ")
+        val rawWords = normSentence.split(' ').filter { it.isNotEmpty() }
+        if (rawWords.isEmpty()) return false
+
+        val wordsAfterLeadingYa = rawWords.dropWhile { it == "يا" || it == "ياا" }
+        val firstFiveRaw = rawWords.take(5)
+        val firstFiveAfterYa = wordsAfterLeadingYa.take(5)
+
+        val nameWords = normName.split(' ').filter { it.isNotEmpty() }
+        if (nameWords.size == 1) {
+            val target = nameWords[0]
+            val candidatePool = (firstFiveRaw + firstFiveAfterYa).distinct()
+            if (candidatePool.any { wordMatchesExactIgnoringYa(it, target) }) {
+                return true
+            }
+            if (target.length >= 3 && rawWords.any { wordMatchesEditDistanceOne(it, target) }) {
+                return true
+            }
+            return false
+        }
+
+        val phraseRaw = firstFiveRaw.joinToString(" ")
+        val phraseAfterYa = firstFiveAfterYa.joinToString(" ")
+        if (containsWholePhrase(phraseRaw, normName) || containsWholePhrase(phraseAfterYa, normName)) {
+            return true
+        }
+        if (normName.length >= 3 && rawWords.any { levenshteinDistance(it, normName) <= 1 }) {
+            return true
+        }
+        return false
+    }
+
+    private fun wordMatchesExactIgnoringYa(word: String, target: String): Boolean {
+        if (word == target) return true
+        if (word.startsWith("ياا") && word.drop(3) == target) return true
+        if (word.startsWith("يا") && word.drop(2) == target) return true
+        return false
+    }
+
+    private fun wordMatchesEditDistanceOne(word: String, target: String): Boolean {
+        if (levenshteinDistance(word, target) <= 1) return true
+        if (word.startsWith("ياا")) {
+            val stripped = word.drop(3)
+            if (stripped.isNotEmpty() && levenshteinDistance(stripped, target) <= 1) return true
+        }
+        if (word.startsWith("يا")) {
+            val stripped = word.drop(2)
+            if (stripped.isNotEmpty() && levenshteinDistance(stripped, target) <= 1) return true
+        }
+        return false
+    }
+
+    private fun containsWholePhrase(haystack: String, phrase: String): Boolean {
+        if (haystack == phrase) return true
+        return haystack.startsWith("$phrase ") ||
+            haystack.endsWith(" $phrase") ||
+            haystack.contains(" $phrase ")
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(
+                    curr[j - 1] + 1,
+                    prev[j] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            System.arraycopy(curr, 0, prev, 0, b.length + 1)
+        }
+        return prev[b.length]
     }
 
     private fun normalizeArabic(input: String): String {
@@ -566,8 +484,9 @@ class AlwaysListeningService : Service() {
     }
 
     private fun stopServiceCleanly() {
-        endWakeConversationAndPause()
+        pauseMicForForeground()
         liveManager.closeSession()
+        AlwaysListeningCoordinator.updateSessionStatus(ConnectionStatus.IDLE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -579,9 +498,9 @@ class AlwaysListeningService : Service() {
 
     override fun onDestroy() {
         isServiceDestroyed = true
+        isMicCaptureRunning = false
         AlwaysListeningCoordinator.onMicBusyChanged = null
-        activeTurnWatchdogJob?.cancel()
-        destroySpeechRecognizer()
+        AlwaysListeningCoordinator.updateSessionStatus(ConnectionStatus.IDLE)
         liveManager.closeSession()
         audioEngine.release()
         scope.cancel()
@@ -591,8 +510,8 @@ class AlwaysListeningService : Service() {
     companion object {
         const val ACTION_STOP = "com.example.ACTION_STOP_ALWAYS_LISTENING"
         private const val MAX_BUFFERED_AUDIO_CHUNKS = 200
-        private val ARABIC_DIACRITICS_REGEX = Regex("[\\u064B-\\u065F\\u0670]")
-        private val PUNCTUATION_REGEX = Regex("[،,:;؛.؟?!ـ\"'()\\[\\]]")
+        private val ARABIC_DIACRITICS_REGEX = Regex("[\\u064B-\\u065F\\u0670\\u0640]")
+        private val PUNCTUATION_REGEX = Regex("[،,:;؛.؟?!\"'()\\[\\]{}<>/\\\\-]")
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val SILENCE_COMMAND_REGEX =
             Regex("(^|\\s)(خلاص اسكت|اسكت|متكلمش|ماتكلمش|متتكلمش)(\\s|$)")

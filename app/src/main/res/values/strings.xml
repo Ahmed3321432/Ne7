@@ -4,7 +4,7 @@
     <string name="chat_status_online">متصل</string>
     <string name="chat_status_listening">سمعتك...</string>
     <string name="chat_status_thinking">بيجهز الرد...</string>
-    <string name="chat_status_reconnecting">ثانية واحدة...</string>
+    <string name="chat_status_reconnecting">بيعيد المحاولة</string>
     <string name="chat_input_placeholder">اكتب رسالة...</string>
     <string name="chat_empty_hint">اكتب رسالة أو اضغط مطولاً على المايك عشان تبعت رسالة صوتية، أو اضغط على التليفون للمكالمة.</string>
     <string name="chat_mic_holding">سمعتك...</string>
